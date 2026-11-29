@@ -28,6 +28,7 @@ from common import default_stats_path, default_areas_path
 
 COUNTRIES = {"ru": "RU", "kz": "KZ", "by": "BY"}
 URL_TEMPLATE = "https://stats.hh.ru/api/v1/data/{code}"
+AREAS_URL = "https://api.hh.ru/areas"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 hh-stats/1.0"
@@ -143,15 +144,36 @@ def download(country: str, output: str, retries: int = 8, timeout: int = 300) ->
     raise SystemExit(f"Failed to download '{country}' after {retries} attempts: {last_err}")
 
 
+def download_areas(output: str) -> None:
+    """Download the raw /areas dictionary (returns all countries) to ``output``."""
+    out_dir = os.path.dirname(os.path.abspath(output))
+    os.makedirs(out_dir, exist_ok=True)
+    resp = requests.get(
+        AREAS_URL,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    with open(output, "w", encoding="utf-8") as fh:
+        json.dump(resp.json(), fh, ensure_ascii=False)
+    print(f"Saved areas: {output} ({os.path.getsize(output)} bytes)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Download hh.ru career-stats JSON.")
     parser.add_argument("--country", required=True, type=str.lower, choices=sorted(COUNTRIES),
                         help="ru, kz or by")
-    parser.add_argument("--output", required=True, help="path to the output JSON file")
+    parser.add_argument("--output", default=None,
+                        help="output JSON path (default: data/stats_{country}_{today}.json)")
+    parser.add_argument("--areas-output", default=None,
+                        help="path to save the /areas dictionary (default: data/areas_{today}.json)")
     parser.add_argument("--retries", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=300, help="per-read timeout, seconds")
     args = parser.parse_args()
-    download(args.country, args.output, args.retries, args.timeout)
+    output = args.output or str(default_stats_path(args.country))
+    areas_output = args.areas_output or str(default_areas_path())
+    download(args.country, output, args.retries, args.timeout)
+    download_areas(areas_output)
 
 
 if __name__ == "__main__":
