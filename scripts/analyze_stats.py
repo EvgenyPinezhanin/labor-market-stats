@@ -38,7 +38,13 @@ import sys
 
 import requests
 
-from common import GEOJSON_DIR, flatten_areas
+from common import (
+    COUNTRY_FOLDER,
+    DATA_DIR,
+    GEOJSON_DIR,
+    flatten_areas,
+    latest_dated_file,
+)
 
 COUNTRY_ROOTS = {"ru": "113", "kz": "40", "by": "16"}
 AREAS_URL = "https://api.hh.ru/areas"
@@ -172,17 +178,14 @@ def region_metrics(obj: dict) -> dict[str, dict[str, float]]:
     return out
 
 
-def load_area_map(cache_path: str | None) -> dict[str, dict]:
-    if cache_path and os.path.exists(cache_path):
-        with open(cache_path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
+def load_area_map(path: str | None) -> dict[str, dict]:
+    """Load the /areas dictionary: from a raw JSON file, else fetch it live."""
+    if path and os.path.exists(path):
+        return flatten_areas(_read_json(path))
+    print(f"/areas file not found (path={path}); fetching it live...", file=sys.stderr)
     resp = requests.get(AREAS_URL, headers={"User-Agent": USER_AGENT}, timeout=120)
     resp.raise_for_status()
-    flat = flatten_areas(resp.json())
-    if cache_path:
-        with open(cache_path, "w", encoding="utf-8") as fh:
-            json.dump(flat, fh, ensure_ascii=False)
-    return flat
+    return flatten_areas(resp.json())
 
 
 def _read_json(path: str):
@@ -638,12 +641,14 @@ def snapshot_label(country_rows) -> str:
 # --------------------------------------------------------------------------- #
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze hh.ru career-stats JSON.")
-    parser.add_argument("--input", required=True, help="JSON produced by fetch_stats.py")
+    parser.add_argument("--input", default=None,
+                        help="JSON produced by fetch_stats.py "
+                             "(default: newest data/stats_{country}_*.json)")
     parser.add_argument("--country", required=True, type=str.lower,
                         choices=sorted(COUNTRY_ROOTS), help="ru, kz or by")
     parser.add_argument("--output-dir", default="out", help="directory for CSV and charts")
-    parser.add_argument("--areas-cache", default=None,
-                        help="optional path to cache the /areas dictionary")
+    parser.add_argument("--areas", default=None,
+                        help="raw /areas JSON (default: newest data/areas_*.json)")
     parser.add_argument("--map-source", choices=("hhru", "geojson"), default="hhru",
                         help="map source: 'hhru' (stats.hh.ru map) or 'geojson' (external)")
     parser.add_argument("--geojson", default=None,
@@ -655,14 +660,21 @@ def main() -> None:
     parser.add_argument("--no-maps", action="store_true", help="skip choropleth maps")
     args = parser.parse_args()
 
-    with open(args.input, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    input_path = args.input or latest_dated_file(DATA_DIR, f"stats_{args.country}_")
+    if input_path is None:
+        raise SystemExit(
+            f"No data/stats_{args.country}_*.json found; run "
+            f"fetch_stats.py --country {args.country} first."
+        )
+    areas_path = args.areas or latest_dated_file(DATA_DIR, "areas_")
+
+    data = _read_json(str(input_path))
 
     root = COUNTRY_ROOTS[args.country]
     os.makedirs(args.output_dir, exist_ok=True)
 
     try:
-        area_map = load_area_map(args.areas_cache)
+        area_map = load_area_map(str(areas_path) if areas_path else None)
     except Exception as exc:  # noqa: BLE001
         print(f"Could not load /areas ({exc}); using ids as names", file=sys.stderr)
         area_map = {}
