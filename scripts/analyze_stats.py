@@ -158,11 +158,11 @@ def parse_series(table) -> dict[str, float]:
     return series
 
 
-def region_metrics(obj: dict) -> dict[str, dict[str, float]]:
-    """Return absolute + relative series for one region object (profarea 'all')."""
+def region_metrics(obj: dict, profarea: str = "all") -> dict[str, dict[str, float]]:
+    """Return absolute + relative series for one region object (one profarea)."""
     out: dict[str, dict[str, float]] = {}
     for metric, short in ABS_METRICS:
-        table = obj.get(metric, {}).get("all")
+        table = obj.get(metric, {}).get(profarea)
         if table:
             s = parse_series(table)
             if s:
@@ -172,7 +172,7 @@ def region_metrics(obj: dict) -> dict[str, dict[str, float]]:
         if not isinstance(block, dict):
             continue
         for kind, suf in (("month", "mom"), ("year", "yoy")):
-            table = block.get(kind, {}).get("all")
+            table = block.get(kind, {}).get(profarea)
             if table:
                 s = parse_series(table)
                 if s:
@@ -557,7 +557,7 @@ def hhindex_scale(zmax: float):
     return pts
 
 
-def build_maps(region_rows, maps_dir, geo, mode):
+def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
     """Build the two choropleth maps. Returns region names not shown as polygons."""
     try:
         import plotly.graph_objects as go
@@ -674,7 +674,7 @@ def build_maps(region_rows, maps_dir, geo, mode):
             continue
         fig.update_geos(fitbounds="locations", visible=False,
                         projection_type="natural earth")
-        fig.update_layout(title=f"{title} ({snapshot_label(region_rows)})",
+        fig.update_layout(title=f"{title}{title_suffix} ({snapshot_label(region_rows)})",
                           margin=dict(l=0, r=0, t=40, b=0))
         fig.write_html(os.path.join(maps_dir, fname), include_plotlyjs="cdn")
 
@@ -809,6 +809,13 @@ def main() -> None:
             if unmatched:
                 print(f"Regions not shown as polygons on the '{mode}' map: "
                       f"{', '.join(unmatched)}")
+
+            # IT-only maps (profarea 11) go into a separate maps/it/ folder.
+            it_maps_dir = os.path.join(maps_dir, "it")
+            os.makedirs(it_maps_dir, exist_ok=True)
+            it_metrics = {rid: region_metrics(data[rid], "11") for rid in regions}
+            it_rows, _ = build_tables(it_metrics, region_meta, snapshot_date)
+            build_maps(it_rows, it_maps_dir, geo, mode, title_suffix=" — ИТ")
         except Exception as exc:  # noqa: BLE001
             print(f"Could not build maps ({exc}); skipping", file=sys.stderr)
 
