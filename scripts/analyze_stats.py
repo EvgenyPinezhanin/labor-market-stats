@@ -632,7 +632,10 @@ def build_maps(region_rows, maps_dir, geo, mode):
 
         ex = [(r, pt) for r, pt in extras if r.get(field) is not None]
         exz = [r.get(field) for r, _ in ex]
-        scale_z = z if z else exz
+        # Include city markers in the scale range too, so a marker whose value
+        # exceeds every polygon (e.g. Москва vs Московская область) is not
+        # clamped to the same top colour as the largest polygon.
+        scale_z = z + exz
 
         if field == "hhindex":
             # Continuous gradient anchored to the category thresholds; fixed
