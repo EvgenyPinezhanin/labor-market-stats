@@ -585,7 +585,7 @@ def build_maps(region_rows, maps_dir, geo, mode):
 
     for field, title, fname, scale in (
         ("vacancies", "Вакансии по регионам", "regions_map_vacancies.html", "YlOrRd"),
-        ("hhindex", "hh.индекс (конкуренция) по регионам", "regions_map_hhindex.html", "Viridis"),
+        ("hhindex", "hh.индекс (конкуренция) по регионам", "regions_map_hhindex.html", "Viridis_r"),
         ("resumes", "Резюме по регионам", "regions_map_resumes.html", "Blues"),
     ):
         locs, z, hover = [], [], []
