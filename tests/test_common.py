@@ -2,6 +2,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import common
 
@@ -24,3 +26,13 @@ def test_latest_dated_file_picks_newest_with_prefix(tmp_path):
 
 def test_latest_dated_file_returns_none_when_empty(tmp_path):
     assert common.latest_dated_file(tmp_path, "areas_") is None
+
+
+def test_load_stats_file_raises_clean_error_on_truncated_json(tmp_path):
+    bad = tmp_path / "stats_ru_2026-11-29.json"
+    bad.write_text('{"truncated": ')  # simulates an aborted fetch
+    with pytest.raises(SystemExit) as excinfo:
+        common.load_stats_file(bad)
+    message = str(excinfo.value)
+    assert "incomplete" in message.lower()
+    assert "fetch_stats" in message

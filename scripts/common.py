@@ -7,6 +7,7 @@ repository root, never from the current working directory.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date, datetime
 from pathlib import Path
@@ -63,6 +64,22 @@ def default_stats_path(country: str) -> Path:
 def default_areas_path() -> Path:
     """``data/areas_{today}.json`` — country-agnostic (/areas returns all)."""
     return DATA_DIR / f"areas_{date.today().isoformat()}.json"
+
+
+def load_stats_file(path: Path) -> dict:
+    """Load a stats JSON, turning a truncated/invalid file into a clear error.
+
+    ``fetch_stats.py`` streams into the final dated filename, so an aborted
+    download can leave a truncated file behind; auto-pick must not surface that
+    as a raw ``JSONDecodeError`` traceback.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(
+            f"{path} is incomplete/invalid ({exc}); re-run fetch_stats.py"
+        ) from exc
 
 
 def flatten_areas(nodes, level=0, out=None) -> dict:

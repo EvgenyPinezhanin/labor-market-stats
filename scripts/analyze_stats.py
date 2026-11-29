@@ -39,11 +39,13 @@ import sys
 import requests
 
 from common import (
+    ANALYSIS_DIR,
     COUNTRY_FOLDER,
     DATA_DIR,
     GEOJSON_DIR,
     flatten_areas,
     latest_dated_file,
+    load_stats_file,
 )
 
 COUNTRY_ROOTS = {"ru": "113", "kz": "40", "by": "16"}
@@ -635,14 +637,15 @@ def snapshot_label(country_rows) -> str:
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Analyze hh.ru career-stats JSON.")
     parser.add_argument("--input", default=None,
                         help="JSON produced by fetch_stats.py "
                              "(default: newest data/stats_{country}_*.json)")
     parser.add_argument("--country", required=True, type=str.lower,
                         choices=sorted(COUNTRY_ROOTS), help="ru, kz or by")
-    parser.add_argument("--output-dir", default="analysis", help="base output directory")
+    parser.add_argument("--output-dir", default=str(ANALYSIS_DIR),
+                        help="base output directory (default: repo analysis/)")
     parser.add_argument("--areas", default=None,
                         help="raw /areas JSON (default: newest data/areas_*.json)")
     parser.add_argument("--map-source", choices=("hhru", "geojson"), default="hhru",
@@ -654,7 +657,11 @@ def main() -> None:
     parser.add_argument("--geojson-cache", default=None,
                         help="optional path to cache the map GeoJSON")
     parser.add_argument("--no-maps", action="store_true", help="skip choropleth maps")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     input_path = args.input or latest_dated_file(DATA_DIR, f"stats_{args.country}_")
     if input_path is None:
@@ -664,7 +671,7 @@ def main() -> None:
         )
     areas_path = args.areas or latest_dated_file(DATA_DIR, "areas_")
 
-    data = _read_json(str(input_path))
+    data = load_stats_file(input_path)
 
     root = COUNTRY_ROOTS[args.country]
     out_root = os.path.join(args.output_dir, COUNTRY_FOLDER[args.country])
