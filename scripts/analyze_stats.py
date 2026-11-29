@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""Analyze the hh.ru career-stats JSON: save per-country, per-region and
+per-federal-district CSVs, and build interactive Plotly charts (including
+choropleth maps).
+
+The input is the file produced by ``fetch_stats.py`` from
+``https://stats.hh.ru/api/v1/data/{RU|KZ|BY}``.
+
+Data model recap (per region id):
+    data[region_id][metric][profarea_id] = [
+        ["", "2025", "2026"],
+        [0, v2025_jan, v2026_jan],
+        ...
+        [11, v2025_dec, v2026_dec],
+    ]
+Relative metrics (vacancies, resumes, work formats, employment types) instead
+look like:
+    data[region_id][metric]["month"|"year"][profarea_id] = <same table shape>
+where "month" is month-over-month % change and "year" is year-over-year %.
+
+The country itself is stored under its own root id (RU=113, KZ=40, BY=16), so
+the country total is read straight from that root instead of summing regions
+(which would double count cities nested inside regions). Federal districts are
+stored as aggregate ids 700xxx, mapped to names in FEDERAL_DISTRICTS.
+
+Usage:
+    python analyze_stats.py --input data/stats_ru.json --country ru --output-dir out
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import sys
+
+import requests
+
+from common import GEOJSON_DIR, flatten_areas
+
+COUNTRY_ROOTS = {"ru": "113", "kz": "40", "by": "16"}
+AREAS_URL = "https://api.hh.ru/areas"
+GEOJSON_URL = "https://raw.githubusercontent.com/codeforgermany/click_that_hood/main/public/data/russia.geojson"
+HHRU_MAP_URL = "https://stats.hh.ru/geo/{country}/mapGeo.json"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) hh-stats-analyzer/1.0"
+
+# absolute metric key -> short column name
+ABS_METRICS = [
+    ("numberVacancies", "vacancies"),
+    ("numberResumes", "resumes"),
+    ("hhindex", "hhindex"),
+    ("averageExpected", "expected_salary"),
+    ("averageCompensation", "offered_salary"),
+    ("numberAcceptKidsVacancies", "accept_kids_vacancies"),
+    ("numberVacanciesAh", "vacancies_ah"),
+]
+METRIC_ORDER = [short for _, short in ABS_METRICS]
+
+# relative metric key -> short name; each yields <short>_mom and <short>_yoy
+REL_METRICS = [
+    ("vacancies", "vacancies"),
+    ("resumes", "resumes"),
+    ("wfOnSiteVacancies", "wf_onsite"),
+    ("wfRemoteVacancies", "wf_remote"),
+    ("wfHybridVacancies", "wf_hybrid"),
+    ("wfFieldWorkVacancies", "wf_fieldwork"),
+    ("efFullVacancies", "ef_full"),
+    ("efPartTimeVacancies", "ef_parttime"),
+    ("efProjectVacancies", "ef_project"),
+    ("efSideJobVacancies", "ef_sidejob"),
+    ("efFlyInflyOutVacancies", "ef_flyin"),
+    ("acceptKidsVacancies", "accept_kids"),
+]
+REL_ORDER = [f"{short}_{suf}" for _, short in REL_METRICS for suf in ("mom", "yoy")]
+ALL_METRIC_ORDER = METRIC_ORDER + REL_ORDER
+
+# hh.ru federal district aggregate ids (not exposed by the API; derived by
+# matching each aggregate against the sum of its member regions).
+FEDERAL_DISTRICTS = {
+    "700002": "Северо-Западный ФО",
+    "700003": "Центральный ФО",
+    "700004": "Сибирский ФО",
+    "700005": "Дальневосточный ФО",
+    "700006": "Уральский ФО",
+    "700007": "Приволжский ФО",
+    "700008": "Южный ФО",
+    "700009": "Северо-Кавказский ФО",
+}
+
+PROFAREA_NAMES = {
+    "all": "Все профобласти",
+    "1": "Продажи, обслуживание клиентов",
+    "2": "Розничная торговля",
+    "3": "Финансы, бухгалтерия",
+    "4": "Стратегия, инвестиции, консалтинг",
+    "5": "Административный персонал",
+    "6": "Маркетинг, реклама, PR",
+    "7": "Производство, сервисное обслуживание",
+    "8": "Добыча сырья",
+    "9": "Сельское хозяйство",
+    "10": "Транспорт, логистика, перевозки",
+    "11": "Информационные технологии",
+    "12": "Управление персоналом, тренинги",
+    "13": "Юристы",
+    "14": "Закупки",
+    "15": "Безопасность",
+    "16": "Домашний, обслуживающий персонал",
+    "17": "Рабочий персонал",
+    "18": "Строительство, недвижимость",
+    "19": "Автомобильный бизнес",
+    "20": "Туризм, гостиницы, рестораны",
+    "21": "Спортивные клубы, фитнес, салоны красоты",
+    "22": "Страхование",
+    "23": "Медицина, фармацевтика",
+    "24": "Искусство, развлечения, массмедиа",
+    "25": "Наука, образование",
+    "26": "Высший и средний менеджмент",
+    "27": "Прочее (id 27)",
+}
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def parse_series(table) -> dict[str, float]:
+    """Convert one [header, [idx, v2025, v2026], ...] table into {YYYY-MM: value}."""
+    series: dict[str, float] = {}
+    if not isinstance(table, list) or len(table) < 2:
+        return series
+    for row in table[1:]:
+        if not row:
+            continue
+        try:
+            idx = int(row[0])
+        except (TypeError, ValueError):
+            continue
+        month = idx + 1
+        if len(row) > 1 and row[1] is not None:
+            try:
+                series[f"2025-{month:02d}"] = float(row[1])
+            except (TypeError, ValueError):
+                pass
+        if len(row) > 2 and row[2] is not None:
+            try:
+                series[f"2026-{month:02d}"] = float(row[2])
+            except (TypeError, ValueError):
+                pass
+    return series
+
+
+def region_metrics(obj: dict) -> dict[str, dict[str, float]]:
+    """Return absolute + relative series for one region object (profarea 'all')."""
+    out: dict[str, dict[str, float]] = {}
+    for metric, short in ABS_METRICS:
+        table = obj.get(metric, {}).get("all")
+        if table:
+            s = parse_series(table)
+            if s:
+                out[short] = s
+    for metric, short in REL_METRICS:
+        block = obj.get(metric)
+        if not isinstance(block, dict):
+            continue
+        for kind, suf in (("month", "mom"), ("year", "yoy")):
+            table = block.get(kind, {}).get("all")
+            if table:
+                s = parse_series(table)
+                if s:
+                    out[f"{short}_{suf}"] = s
+    return out
+
+
+def load_area_map(cache_path: str | None) -> dict[str, dict]:
+    if cache_path and os.path.exists(cache_path):
+        with open(cache_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    resp = requests.get(AREAS_URL, headers={"User-Agent": USER_AGENT}, timeout=120)
+    resp.raise_for_status()
+    flat = flatten_areas(resp.json())
+    if cache_path:
+        with open(cache_path, "w", encoding="utf-8") as fh:
+            json.dump(flat, fh, ensure_ascii=False)
+    return flat
+
+
+def _read_json(path: str):
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _write_json(path: str, obj) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh)
+
+
+def _fetch_json(url: str, timeout: int = 180):
+    resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def load_map_geojson(source, country, geojson_file, geojson_url, cache_path):
+    """Return (geojson_dict, mode). Prefer local files, then cache, then network.
+
+    source "hhru"    -> hh.ru's own map (regions are polygons, cities are points)
+    source "geojson" -> an external GeoJSON (e.g. click_that_hood)
+    """
+    if source == "hhru":
+        code = country.lower()
+        local_default = os.path.join(GEOJSON_DIR, f"hhru_map_{code}.geojson")
+        for cand in (cache_path, local_default):
+            if cand and os.path.exists(cand):
+                print(f"Map source: hhru (local {cand})")
+                return _read_json(cand), "hhru"
+        url = HHRU_MAP_URL.format(country=code)
+        print(f"Map source: hhru (fetch {url})")
+        geo = _fetch_json(url)
+        _write_json(cache_path or local_default, geo)
+        return geo, "hhru"
+
+    # source == "geojson"
+    if geojson_file:
+        print(f"Map source: geojson (file {geojson_file})")
+        return _read_json(geojson_file), "geojson"
+    local_default = os.path.join(GEOJSON_DIR, "russia_regions.geojson")
+    if geojson_url:
+        print(f"Map source: geojson (fetch {geojson_url})")
+        geo = _fetch_json(geojson_url)
+        _write_json(cache_path or local_default, geo)
+        return geo, "geojson"
+    for cand in (cache_path, local_default):
+        if cand and os.path.exists(cand):
+            print(f"Map source: geojson (local {cand})")
+            return _read_json(cand), "geojson"
+    print(f"Map source: geojson (fetch {GEOJSON_URL})")
+    geo = _fetch_json(GEOJSON_URL)
+    _write_json(cache_path or local_default, geo)
+    return geo, "geojson"
+
+
+def normalize_region(name: str) -> str:
+    """Normalize a region name so hh.ru and GeoJSON spellings line up."""
+    s = name.lower().replace("ё", "е")
+    s = re.sub(r"[()]", " ", s)
+    s = re.sub(r"[-–—]", " ", s)
+    for word in ("республика", "респ", "область", "край", "автономный", "округ",
+                 "автономная", "ао", "народная", "г.", "город"):
+        s = s.replace(word, " ")
+    s = re.sub(r"[^а-яa-z0-9 ]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if s in ("чувашия", "чувашская"):
+        s = "чуваши"
+    if "якутия" in s:
+        s = "якутия"
+    # typos present in hh.ru's own mapGeo.json
+    s = s.replace("ненецчкий", "ненецкий")
+    s = s.replace("калиниград", "калининград")
+    return s
+
+
+def write_csv(path: str, rows: list[dict], columns: list[str]) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=columns)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({c: row.get(c, "") for c in columns})
+
+
+# --------------------------------------------------------------------------- #
+# tables
+# --------------------------------------------------------------------------- #
+def build_wide_rows(metrics: dict[str, dict[str, float]], order: list[str]) -> list[dict]:
+    dates = sorted({d for s in metrics.values() for d in s})
+    rows = []
+    for d in dates:
+        row = {"date": d}
+        for short in order:
+            row[short] = metrics.get(short, {}).get(d)
+        rows.append(row)
+    return rows
+
+
+def build_tables(entries: dict[str, dict[str, dict[str, float]]], meta, snapshot_date):
+    """entries: {rid: {metric: series}}; meta(rid)->(name, level, parent, parent_name)."""
+    latest_rows = []
+    tidy_rows = []
+    for rid, per_metric in entries.items():
+        name, level, parent, parent_name = meta(rid)
+        for short, series in per_metric.items():
+            for d, v in series.items():
+                tidy_rows.append(
+                    {"region_id": rid, "name": name, "level": level,
+                     "date": d, "metric": short, "value": v}
+                )
+        row = {"region_id": rid, "name": name, "level": level,
+               "parent": parent, "parent_name": parent_name, "date": snapshot_date}
+        for short in ALL_METRIC_ORDER:
+            row[short] = per_metric.get(short, {}).get(snapshot_date)
+        latest_rows.append(row)
+    latest_rows.sort(key=lambda r: (r["vacancies"] is None, -(r["vacancies"] or 0)))
+    return latest_rows, tidy_rows
+
+
+# --------------------------------------------------------------------------- #
+# charts
+# --------------------------------------------------------------------------- #
+def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
+    try:
+        import plotly.graph_objects as go
+        from plotly.subplots import make_subplots
+    except ImportError:
+        print("plotly is not installed; skipping charts (pip install plotly)",
+              file=sys.stderr)
+        return
+
+    charts_dir = os.path.join(out_dir, "charts")
+    os.makedirs(charts_dir, exist_ok=True)
+    dates = [r["date"] for r in country_abs]
+
+    def _write_html(fig, path):
+        fig.write_html(path, include_plotlyjs="cdn")
+
+    def col(rows, name):
+        return [r.get(name) for r in rows]
+
+    # 1. vacancies vs resumes (dual axis)
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(go.Scatter(x=dates, y=col(country_abs, "vacancies"), name="Вакансии",
+                             mode="lines+markers"), secondary_y=False)
+    fig.add_trace(go.Scatter(x=dates, y=col(country_abs, "resumes"), name="Резюме",
+                             mode="lines+markers"), secondary_y=True)
+    fig.update_layout(title="Вакансии и резюме по месяцам (страна)",
+                      xaxis_title="Месяц", hovermode="x unified")
+    fig.update_yaxes(title_text="Вакансии", secondary_y=False)
+    fig.update_yaxes(title_text="Резюме", secondary_y=True)
+    _write_html(fig, os.path.join(charts_dir, "country_vacancies_resumes.html"))
+
+    # 2. hh.index
+    fig = go.Figure(go.Scatter(x=dates, y=col(country_abs, "hhindex"), name="hh.индекс",
+                               mode="lines+markers"))
+    fig.update_layout(title="hh.индекс (конкуренция) по месяцам",
+                      xaxis_title="Месяц", yaxis_title="hh.индекс", hovermode="x unified")
+    _write_html(fig, os.path.join(charts_dir, "country_hhindex.html"))
+
+    # 3. salaries (expected vs offered)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=dates, y=col(country_abs, "offered_salary"),
+                             name="Предлагаемая (вакансии)", mode="lines+markers"))
+    fig.add_trace(go.Scatter(x=dates, y=col(country_abs, "expected_salary"),
+                             name="Ожидаемая (резюме)", mode="lines+markers"))
+    fig.update_layout(title="Медианные зарплаты по месяцам, ₽",
+                      xaxis_title="Месяц", yaxis_title="₽", hovermode="x unified")
+    _write_html(fig, os.path.join(charts_dir, "country_salary.html"))
+
+    # 4. top regions by vacancies (top-level regions only)
+    top = [r for r in region_rows if r.get("level") == 1 and r.get("vacancies")]
+    top = sorted(top, key=lambda r: r["vacancies"], reverse=True)[:15]
+    if top:
+        fig = go.Figure(go.Bar(
+            x=[r["vacancies"] for r in top][::-1],
+            y=[r["name"] for r in top][::-1],
+            orientation="h",
+        ))
+        fig.update_layout(title=f"Топ-15 регионов по вакансиям ({snapshot_label(country_abs)})",
+                          xaxis_title="Вакансии", yaxis_title="")
+        _write_html(fig, os.path.join(charts_dir, "top_regions_vacancies.html"))
+
+    # 5. profarea structure for the country (latest month)
+    obj = data.get(root, {})
+    prof_vals = {}
+    for pid in PROFAREA_NAMES:
+        if pid == "all":
+            continue
+        table = obj.get("numberVacancies", {}).get(pid)
+        if not table:
+            continue
+        s = parse_series(table)
+        if s:
+            prof_vals[pid] = s[max(s)]
+    if prof_vals:
+        items = sorted(prof_vals.items(), key=lambda kv: kv[1], reverse=True)[:15]
+        fig = go.Figure(go.Bar(
+            x=[v for _, v in items][::-1],
+            y=[PROFAREA_NAMES.get(k, k) for k, _ in items][::-1],
+            orientation="h",
+        ))
+        fig.update_layout(title=f"Вакансии по профобластям — страна ({snapshot_label(country_abs)})",
+                          xaxis_title="Вакансии", yaxis_title="")
+        _write_html(fig, os.path.join(charts_dir, "profarea_structure.html"))
+
+    # 6. vacancies / resumes YoY change
+    rdates = [r["date"] for r in country_rel]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=rdates, y=col(country_rel, "vacancies_yoy"),
+                             name="Вакансии, г/г", mode="lines+markers"))
+    fig.add_trace(go.Scatter(x=rdates, y=col(country_rel, "resumes_yoy"),
+                             name="Резюме, г/г", mode="lines+markers"))
+    fig.update_layout(title="Динамика вакансий и резюме, год к году, %",
+                      xaxis_title="Месяц", yaxis_title="%", hovermode="x unified")
+    _write_html(fig, os.path.join(charts_dir, "country_vacancies_resumes_yoy.html"))
+
+    # 7. work format YoY change
+    fig = go.Figure()
+    for short, label in (("wf_onsite", "Офис"), ("wf_hybrid", "Гибрид"),
+                         ("wf_remote", "Удалёнка"), ("wf_fieldwork", "Разъездная")):
+        fig.add_trace(go.Scatter(x=rdates, y=col(country_rel, f"{short}_yoy"),
+                                 name=label, mode="lines+markers"))
+    fig.update_layout(title="Форматы работы, год к году, %",
+                      xaxis_title="Месяц", yaxis_title="%", hovermode="x unified")
+    _write_html(fig, os.path.join(charts_dir, "country_workform_yoy.html"))
+
+    # 8. employment type YoY change
+    fig = go.Figure()
+    for short, label in (("ef_full", "Полная"), ("ef_parttime", "Частичная"),
+                         ("ef_project", "Проектная"), ("ef_sidejob", "Подработка"),
+                         ("ef_flyin", "Вахта")):
+        fig.add_trace(go.Scatter(x=rdates, y=col(country_rel, f"{short}_yoy"),
+                                 name=label, mode="lines+markers"))
+    fig.update_layout(title="Типы занятости, год к году, %",
+                      xaxis_title="Месяц", yaxis_title="%", hovermode="x unified")
+    _write_html(fig, os.path.join(charts_dir, "country_employment_yoy.html"))
+
+
+def _point_latlon(feature):
+    geom = feature.get("geometry") or {}
+    if geom.get("type") == "Point":
+        lon, lat = geom["coordinates"][:2]
+        return lat, lon
+    return None
+
+
+def _iter_lons(coords):
+    if isinstance(coords, (list, tuple)):
+        if coords and isinstance(coords[0], (int, float)):
+            yield coords[0]
+        else:
+            for c in coords:
+                yield from _iter_lons(c)
+
+
+def _compute_lon_shift(features):
+    """hh.ru map uses unwrapped longitudes (>180 for Chukotka). Shift them all
+    into [-180, 180] so plotly does not wrap polygons across the whole map."""
+    lons = []
+    for f in features:
+        lons.extend(_iter_lons((f.get("geometry") or {}).get("coordinates")))
+    if not lons or max(lons) <= 180:
+        return 0.0
+    return -((min(lons) + max(lons)) / 2.0)
+
+
+def _shift_coords(coords, shift):
+    if isinstance(coords, (list, tuple)):
+        if coords and isinstance(coords[0], (int, float)):
+            return [coords[0] + shift, *coords[1:]]
+        return [_shift_coords(c, shift) for c in coords]
+    return coords
+
+
+def _shift_feature(feature, shift):
+    if not shift:
+        return feature
+    geom = dict(feature.get("geometry") or {})
+    if "coordinates" in geom:
+        geom["coordinates"] = _shift_coords(geom["coordinates"], shift)
+    return {**feature, "geometry": geom}
+
+
+def _signed_area(ring):
+    a = 0.0
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        a += x1 * y2 - x2 * y1
+    return a / 2.0
+
+
+def _line_to_polygon(feature):
+    """hh.ru stores region rings as closed LineStrings; turn them into Polygons.
+
+    Plotly's choropleth only fills the interior when the outer ring is clockwise,
+    and it fills the whole map for self-intersecting rings. Shapely handles both
+    (buffer(0) repairs, orient(-1) makes the exterior clockwise); without shapely
+    we fall back to a simple clockwise reversal.
+    """
+    geom = feature.get("geometry") or {}
+    if geom.get("type") != "LineString":
+        return feature
+    coords = geom.get("coordinates") or []
+    if len(coords) < 4:
+        return feature
+    ring = list(coords)
+    if ring[0] != ring[-1]:
+        ring.append(ring[0])  # close the ring
+    props = feature.get("properties", {})
+
+    try:
+        from shapely.geometry import (
+            Polygon as ShPolygon, MultiPolygon as ShMultiPolygon, mapping,
+        )
+        from shapely.geometry.polygon import orient
+
+        sp = ShPolygon(ring)
+        if not sp.is_valid:
+            sp = sp.buffer(0)  # repair self-intersections
+        if sp.is_empty:
+            raise ValueError("empty geometry")
+        if sp.geom_type == "Polygon":
+            sp = orient(sp, sign=-1.0)  # exterior clockwise
+        else:
+            sp = ShMultiPolygon([orient(p, sign=-1.0) for p in sp.geoms])
+        return {"type": "Feature", "properties": props, "geometry": mapping(sp)}
+    except Exception:  # noqa: BLE001 - shapely missing or repair failed
+        if _signed_area(ring) > 0:
+            ring = ring[::-1]  # clockwise
+        return {"type": "Feature", "properties": props,
+                "geometry": {"type": "Polygon", "coordinates": [ring]}}
+
+
+def build_maps(region_rows, out_dir, geo, mode):
+    """Build the two choropleth maps. Returns region names not shown as polygons."""
+    try:
+        import plotly.graph_objects as go
+    except ImportError:
+        print("plotly is not installed; skipping maps", file=sys.stderr)
+        return []
+
+    charts_dir = os.path.join(out_dir, "charts")
+    os.makedirs(charts_dir, exist_ok=True)
+
+    features = geo.get("features", [])
+    marker_by_norm = {}
+    if mode == "hhru":
+        # hh.ru map: regions are closed LineStrings (some longitudes > 180), cities
+        # are Points. Convert rings to Polygons and shift longitudes into [-180, 180].
+        lon_shift = _compute_lon_shift(features)
+        line_feats = [_shift_feature(_line_to_polygon(f), lon_shift)
+                      for f in features
+                      if (f.get("properties") or {}).get("shape") == "Line"]
+        for f in features:
+            if (f.get("properties") or {}).get("shape") == "Marker":
+                marker_by_norm[normalize_region(f["properties"]["name"])] = _shift_feature(f, lon_shift)
+        plot_geo = {"type": "FeatureCollection", "features": line_feats}
+    else:
+        plot_geo = geo
+
+    geo_by_norm = {}
+    for f in plot_geo["features"]:
+        nm = (f.get("properties") or {}).get("name")
+        if nm:
+            geo_by_norm[normalize_region(nm)] = nm
+
+    top = [r for r in region_rows if r.get("level") == 1]
+    matched = []
+    for r in top:
+        gname = geo_by_norm.get(normalize_region(r["name"]))
+        if gname:
+            matched.append((r, gname))
+
+    # Point markers: on the hhru map every city (Москва/СПб + millionniki) is a
+    # 'Marker' feature. Show all of them that carry data (only for hhru source).
+    extras = []
+    marker_norms = set()
+    if marker_by_norm:
+        for r in region_rows:
+            if geo_by_norm.get(normalize_region(r["name"])):
+                continue  # already covered by a polygon
+            feat = marker_by_norm.get(normalize_region(r["name"]))
+            if not feat:
+                continue
+            pt = _point_latlon(feat)
+            if pt:
+                extras.append((r, pt))
+                marker_norms.add(normalize_region(r["name"]))
+
+    # Regions shown neither as polygons nor as marker points.
+    unmatched = [r["name"] for r in top
+                 if not geo_by_norm.get(normalize_region(r["name"]))
+                 and normalize_region(r["name"]) not in marker_norms]
+
+    for field, title, fname, scale in (
+        ("vacancies", "Вакансии по регионам", "regions_map_vacancies.html", "YlOrRd"),
+        ("hhindex", "hh.индекс (конкуренция) по регионам", "regions_map_hhindex.html", "Viridis"),
+    ):
+        locs, z, hover = [], [], []
+        for r, gname in matched:
+            v = r.get(field)
+            if v is None:
+                continue
+            locs.append(gname)
+            z.append(v)
+            hover.append(f"<b>{r['name']}</b><br>{field}: {v}")
+
+        ex = [(r, pt) for r, pt in extras if r.get(field) is not None]
+        exz = [r.get(field) for r, _ in ex]
+        scale_z = z if z else exz
+        cmin = min(scale_z) if scale_z else None
+        cmax = max(scale_z) if scale_z else None
+
+        fig = go.Figure()
+        if locs:
+            fig.add_trace(go.Choropleth(
+                geojson=plot_geo, locations=locs, z=z,
+                featureidkey="properties.name", colorscale=scale,
+                zmin=cmin, zmax=cmax, colorbar=dict(title=field),
+                text=hover, hoverinfo="text",
+            ))
+        if ex:
+            fig.add_trace(go.Scattergeo(
+                lat=[pt[0] for _, pt in ex], lon=[pt[1] for _, pt in ex],
+                text=[f"<b>{r['name']}</b><br>{field}: {r.get(field)}" for r, _ in ex],
+                hoverinfo="text", mode="markers",
+                marker=dict(size=13, color=exz, colorscale=scale, cmin=cmin, cmax=cmax,
+                            line=dict(width=1, color="black"), showscale=False),
+            ))
+        if not locs and not ex:
+            continue
+        fig.update_geos(fitbounds="locations", visible=False,
+                        projection_type="natural earth")
+        fig.update_layout(title=f"{title} ({snapshot_label(region_rows)})",
+                          margin=dict(l=0, r=0, t=40, b=0))
+        fig.write_html(os.path.join(charts_dir, fname), include_plotlyjs="cdn")
+
+    return sorted(set(unmatched))
+
+
+def snapshot_label(country_rows) -> str:
+    dates = [r["date"] for r in country_rows if r.get("vacancies") is not None]
+    return max(dates) if dates else ""
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Analyze hh.ru career-stats JSON.")
+    parser.add_argument("--input", required=True, help="JSON produced by fetch_stats.py")
+    parser.add_argument("--country", required=True, type=str.lower,
+                        choices=sorted(COUNTRY_ROOTS), help="ru, kz or by")
+    parser.add_argument("--output-dir", default="out", help="directory for CSV and charts")
+    parser.add_argument("--areas-cache", default=None,
+                        help="optional path to cache the /areas dictionary")
+    parser.add_argument("--map-source", choices=("hhru", "geojson"), default="hhru",
+                        help="map source: 'hhru' (stats.hh.ru map) or 'geojson' (external)")
+    parser.add_argument("--geojson", default=None,
+                        help="local GeoJSON file (for --map-source geojson)")
+    parser.add_argument("--geojson-url", default=None,
+                        help="GeoJSON URL to fetch (for --map-source geojson)")
+    parser.add_argument("--geojson-cache", default=None,
+                        help="optional path to cache the map GeoJSON")
+    parser.add_argument("--no-maps", action="store_true", help="skip choropleth maps")
+    args = parser.parse_args()
+
+    with open(args.input, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    root = COUNTRY_ROOTS[args.country]
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    try:
+        area_map = load_area_map(args.areas_cache)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Could not load /areas ({exc}); using ids as names", file=sys.stderr)
+        area_map = {}
+
+    # ---- country ----
+    country_metrics = region_metrics(data.get(root) or {})
+    if not country_metrics:
+        raise SystemExit(
+            f"Country root '{root}' is not present in the input file. "
+            "The file may be incomplete (truncated download)."
+        )
+    country_abs = build_wide_rows(country_metrics, METRIC_ORDER)
+    country_rel = build_wide_rows(country_metrics, REL_ORDER)
+    write_csv(os.path.join(args.output_dir, "country_timeseries.csv"),
+              country_abs, ["date"] + METRIC_ORDER)
+    write_csv(os.path.join(args.output_dir, "country_relative_timeseries.csv"),
+              country_rel, ["date"] + REL_ORDER)
+
+    snapshot_date = snapshot_label(country_abs)
+
+    # ---- regions (known areas, excluding the country root) ----
+    known = set(area_map)
+    has_hierarchy = len(known) > 50
+    regions: dict[str, dict[str, dict[str, float]]] = {}
+    districts: dict[str, dict[str, dict[str, float]]] = {}
+    skipped: list[str] = []
+    for rid, obj in data.items():
+        if rid == root:
+            continue
+        if rid in FEDERAL_DISTRICTS:
+            districts[rid] = region_metrics(obj)
+        elif has_hierarchy and rid not in known:
+            skipped.append(rid)
+        else:
+            regions[rid] = region_metrics(obj)
+
+    def region_meta(rid):
+        info = area_map.get(rid, {})
+        parent = info.get("parent_id")
+        parent_name = area_map.get(parent, {}).get("name", "") if parent else ""
+        return info.get("name", rid), info.get("level"), parent, parent_name
+
+    def district_meta(rid):
+        return FEDERAL_DISTRICTS.get(rid, rid), "district", "", ""
+
+    region_rows, region_tidy = build_tables(regions, region_meta, snapshot_date)
+    write_csv(os.path.join(args.output_dir, "regions_latest.csv"),
+              region_rows,
+              ["region_id", "name", "level", "parent", "parent_name", "date"] + ALL_METRIC_ORDER)
+    write_csv(os.path.join(args.output_dir, "regions_timeseries.csv"),
+              region_tidy,
+              ["region_id", "name", "level", "date", "metric", "value"])
+
+    # ---- federal districts ----
+    district_rows, district_tidy = build_tables(districts, district_meta, snapshot_date)
+    write_csv(os.path.join(args.output_dir, "federal_districts_latest.csv"),
+              district_rows,
+              ["region_id", "name", "level", "date"] + ALL_METRIC_ORDER)
+    write_csv(os.path.join(args.output_dir, "federal_districts_timeseries.csv"),
+              district_tidy,
+              ["region_id", "name", "level", "date", "metric", "value"])
+
+    # ---- charts ----
+    build_charts(country_abs, country_rel, region_rows, data, root, args.output_dir)
+    if not args.no_maps:
+        try:
+            geo, mode = load_map_geojson(args.map_source, args.country,
+                                         args.geojson, args.geojson_url, args.geojson_cache)
+            unmatched = build_maps(region_rows, args.output_dir, geo, mode)
+            if unmatched:
+                print(f"Regions not shown as polygons on the '{mode}' map: "
+                      f"{', '.join(unmatched)}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Could not build maps ({exc}); skipping", file=sys.stderr)
+
+    print(f"Country rows: {len(country_abs)} | regions: {len(region_rows)} | "
+          f"districts: {len(district_rows)} | tidy rows: {len(region_tidy) + len(district_tidy)}")
+    if skipped:
+        print(f"Skipped {len(skipped)} unknown entries: {', '.join(sorted(skipped))}")
+    print(f"Snapshot date: {snapshot_date}")
+    print(f"Written to: {os.path.abspath(args.output_dir)}")
+
+
+if __name__ == "__main__":
+    main()
