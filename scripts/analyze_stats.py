@@ -525,6 +525,38 @@ def _line_to_polygon(feature):
                 "geometry": {"type": "Polygon", "coordinates": [ring]}}
 
 
+# hh.индекс: continuous gradient anchored at the category boundaries. Cold =
+# worse, so a high index (employer's market) is dark purple, low is warm yellow.
+HHI_ANCHORS = [0.0, 2.0, 4.0, 8.0, 12.0]
+HHI_ANCHOR_COLORS = ["#fde725", "#b8de29", "#6ece58", "#35b779", "#31688e"]
+HHI_TOP_COLOR = "#440154"
+HHI_RANGES = [
+    (0.0, 2.0, "острый дефицит соискателей"),
+    (2.0, 4.0, "дефицит соискателей"),
+    (4.0, 8.0, "умеренная конкуренция"),
+    (8.0, 12.0, "высокая конкуренция (рынок работодателя)"),
+    (12.0, float("inf"), "крайне высокая конкуренция"),
+]
+
+
+def hhindex_category(value: float) -> str:
+    for _lo, hi, label in HHI_RANGES:
+        if value < hi:
+            return label
+    return HHI_RANGES[-1][2]
+
+
+def hhindex_scale(zmax: float):
+    """Continuous colorscale anchored at the hh.index category boundaries."""
+    zmax = max(zmax, 12.0)
+    pts = [[0.0, HHI_ANCHOR_COLORS[0]]]
+    for anchor, color in zip(HHI_ANCHORS[1:], HHI_ANCHOR_COLORS[1:]):
+        if anchor < zmax:
+            pts.append([anchor / zmax, color])
+    pts.append([1.0, HHI_TOP_COLOR])
+    return pts
+
+
 def build_maps(region_rows, maps_dir, geo, mode):
     """Build the two choropleth maps. Returns region names not shown as polygons."""
     try:
@@ -595,28 +627,44 @@ def build_maps(region_rows, maps_dir, geo, mode):
                 continue
             locs.append(gname)
             z.append(v)
-            hover.append(f"<b>{r['name']}</b><br>{field}: {v}")
+            label = f"<br>{hhindex_category(v)}" if field == "hhindex" else ""
+            hover.append(f"<b>{r['name']}</b><br>{field}: {v}{label}")
 
         ex = [(r, pt) for r, pt in extras if r.get(field) is not None]
         exz = [r.get(field) for r, _ in ex]
         scale_z = z if z else exz
-        cmin = min(scale_z) if scale_z else None
-        cmax = max(scale_z) if scale_z else None
+
+        if field == "hhindex":
+            # Continuous gradient anchored to the category thresholds; fixed
+            # 0..max(12, data) domain so 12 and 20 stay distinct colours.
+            zmin = 0.0
+            zmax = max(12.0, max(scale_z)) if scale_z else 12.0
+            colorscale = hhindex_scale(zmax)
+            colorbar = dict(title=field, tickvals=[0, 2, 4, 8, 12],
+                            ticktext=["0", "2", "4", "8", "≥12"])
+        else:
+            zmin = min(scale_z) if scale_z else None
+            zmax = max(scale_z) if scale_z else None
+            colorscale = scale
+            colorbar = dict(title=field)
 
         fig = go.Figure()
         if locs:
             fig.add_trace(go.Choropleth(
                 geojson=plot_geo, locations=locs, z=z,
-                featureidkey="properties.name", colorscale=scale,
-                zmin=cmin, zmax=cmax, colorbar=dict(title=field),
+                featureidkey="properties.name", colorscale=colorscale,
+                zmin=zmin, zmax=zmax, colorbar=colorbar,
                 text=hover, hoverinfo="text",
             ))
         if ex:
             fig.add_trace(go.Scattergeo(
                 lat=[pt[0] for _, pt in ex], lon=[pt[1] for _, pt in ex],
-                text=[f"<b>{r['name']}</b><br>{field}: {r.get(field)}" for r, _ in ex],
+                text=[f"<b>{r['name']}</b><br>{field}: {r.get(field)}"
+                      + (f"<br>{hhindex_category(r.get(field))}" if field == "hhindex" else "")
+                      for r, _ in ex],
                 hoverinfo="text", mode="markers",
-                marker=dict(size=13, color=exz, colorscale=scale, cmin=cmin, cmax=cmax,
+                marker=dict(size=13, color=exz, colorscale=colorscale,
+                            cmin=zmin, cmax=zmax,
                             line=dict(width=1, color="black"), showscale=False),
             ))
         if not locs and not ex:
