@@ -310,7 +310,8 @@ def build_tables(entries: dict[str, dict[str, dict[str, float]]], meta, snapshot
 # --------------------------------------------------------------------------- #
 # charts
 # --------------------------------------------------------------------------- #
-def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
+def build_charts(country_abs, country_rel, region_rows, data, root,
+                 statistics_dir, regions_dir):
     try:
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
@@ -319,8 +320,6 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
               file=sys.stderr)
         return
 
-    charts_dir = os.path.join(out_dir, "charts")
-    os.makedirs(charts_dir, exist_ok=True)
     dates = [r["date"] for r in country_abs]
 
     def _write_html(fig, path):
@@ -339,14 +338,14 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
                       xaxis_title="Месяц", hovermode="x unified")
     fig.update_yaxes(title_text="Вакансии", secondary_y=False)
     fig.update_yaxes(title_text="Резюме", secondary_y=True)
-    _write_html(fig, os.path.join(charts_dir, "country_vacancies_resumes.html"))
+    _write_html(fig, os.path.join(statistics_dir, "country_vacancies_resumes.html"))
 
     # 2. hh.index
     fig = go.Figure(go.Scatter(x=dates, y=col(country_abs, "hhindex"), name="hh.индекс",
                                mode="lines+markers"))
     fig.update_layout(title="hh.индекс (конкуренция) по месяцам",
                       xaxis_title="Месяц", yaxis_title="hh.индекс", hovermode="x unified")
-    _write_html(fig, os.path.join(charts_dir, "country_hhindex.html"))
+    _write_html(fig, os.path.join(statistics_dir, "country_hhindex.html"))
 
     # 3. salaries (expected vs offered)
     fig = go.Figure()
@@ -356,7 +355,7 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
                              name="Ожидаемая (резюме)", mode="lines+markers"))
     fig.update_layout(title="Медианные зарплаты по месяцам, ₽",
                       xaxis_title="Месяц", yaxis_title="₽", hovermode="x unified")
-    _write_html(fig, os.path.join(charts_dir, "country_salary.html"))
+    _write_html(fig, os.path.join(statistics_dir, "country_salary.html"))
 
     # 4. top regions by vacancies (top-level regions only)
     top = [r for r in region_rows if r.get("level") == 1 and r.get("vacancies")]
@@ -369,7 +368,7 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
         ))
         fig.update_layout(title=f"Топ-15 регионов по вакансиям ({snapshot_label(country_abs)})",
                           xaxis_title="Вакансии", yaxis_title="")
-        _write_html(fig, os.path.join(charts_dir, "top_regions_vacancies.html"))
+        _write_html(fig, os.path.join(regions_dir, "top_regions_vacancies.html"))
 
     # 5. profarea structure for the country (latest month)
     obj = data.get(root, {})
@@ -392,7 +391,7 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
         ))
         fig.update_layout(title=f"Вакансии по профобластям — страна ({snapshot_label(country_abs)})",
                           xaxis_title="Вакансии", yaxis_title="")
-        _write_html(fig, os.path.join(charts_dir, "profarea_structure.html"))
+        _write_html(fig, os.path.join(statistics_dir, "profarea_structure.html"))
 
     # 6. vacancies / resumes YoY change
     rdates = [r["date"] for r in country_rel]
@@ -403,7 +402,7 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
                              name="Резюме, г/г", mode="lines+markers"))
     fig.update_layout(title="Динамика вакансий и резюме, год к году, %",
                       xaxis_title="Месяц", yaxis_title="%", hovermode="x unified")
-    _write_html(fig, os.path.join(charts_dir, "country_vacancies_resumes_yoy.html"))
+    _write_html(fig, os.path.join(statistics_dir, "country_vacancies_resumes_yoy.html"))
 
     # 7. work format YoY change
     fig = go.Figure()
@@ -413,7 +412,7 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
                                  name=label, mode="lines+markers"))
     fig.update_layout(title="Форматы работы, год к году, %",
                       xaxis_title="Месяц", yaxis_title="%", hovermode="x unified")
-    _write_html(fig, os.path.join(charts_dir, "country_workform_yoy.html"))
+    _write_html(fig, os.path.join(statistics_dir, "country_workform_yoy.html"))
 
     # 8. employment type YoY change
     fig = go.Figure()
@@ -424,7 +423,7 @@ def build_charts(country_abs, country_rel, region_rows, data, root, out_dir):
                                  name=label, mode="lines+markers"))
     fig.update_layout(title="Типы занятости, год к году, %",
                       xaxis_title="Месяц", yaxis_title="%", hovermode="x unified")
-    _write_html(fig, os.path.join(charts_dir, "country_employment_yoy.html"))
+    _write_html(fig, os.path.join(statistics_dir, "country_employment_yoy.html"))
 
 
 def _point_latlon(feature):
@@ -524,16 +523,13 @@ def _line_to_polygon(feature):
                 "geometry": {"type": "Polygon", "coordinates": [ring]}}
 
 
-def build_maps(region_rows, out_dir, geo, mode):
+def build_maps(region_rows, regions_dir, geo, mode):
     """Build the two choropleth maps. Returns region names not shown as polygons."""
     try:
         import plotly.graph_objects as go
     except ImportError:
         print("plotly is not installed; skipping maps", file=sys.stderr)
         return []
-
-    charts_dir = os.path.join(out_dir, "charts")
-    os.makedirs(charts_dir, exist_ok=True)
 
     features = geo.get("features", [])
     marker_by_norm = {}
@@ -626,7 +622,7 @@ def build_maps(region_rows, out_dir, geo, mode):
                         projection_type="natural earth")
         fig.update_layout(title=f"{title} ({snapshot_label(region_rows)})",
                           margin=dict(l=0, r=0, t=40, b=0))
-        fig.write_html(os.path.join(charts_dir, fname), include_plotlyjs="cdn")
+        fig.write_html(os.path.join(regions_dir, fname), include_plotlyjs="cdn")
 
     return sorted(set(unmatched))
 
@@ -646,7 +642,7 @@ def main() -> None:
                              "(default: newest data/stats_{country}_*.json)")
     parser.add_argument("--country", required=True, type=str.lower,
                         choices=sorted(COUNTRY_ROOTS), help="ru, kz or by")
-    parser.add_argument("--output-dir", default="out", help="directory for CSV and charts")
+    parser.add_argument("--output-dir", default="analysis", help="base output directory")
     parser.add_argument("--areas", default=None,
                         help="raw /areas JSON (default: newest data/areas_*.json)")
     parser.add_argument("--map-source", choices=("hhru", "geojson"), default="hhru",
@@ -671,7 +667,12 @@ def main() -> None:
     data = _read_json(str(input_path))
 
     root = COUNTRY_ROOTS[args.country]
-    os.makedirs(args.output_dir, exist_ok=True)
+    out_root = os.path.join(args.output_dir, COUNTRY_FOLDER[args.country])
+    statistics_dir = os.path.join(out_root, "statistics")
+    districts_dir = os.path.join(out_root, "federal_districts")
+    regions_dir = os.path.join(out_root, "regions")
+    for d in (statistics_dir, districts_dir, regions_dir):
+        os.makedirs(d, exist_ok=True)
 
     try:
         area_map = load_area_map(str(areas_path) if areas_path else None)
@@ -688,9 +689,9 @@ def main() -> None:
         )
     country_abs = build_wide_rows(country_metrics, METRIC_ORDER)
     country_rel = build_wide_rows(country_metrics, REL_ORDER)
-    write_csv(os.path.join(args.output_dir, "country_timeseries.csv"),
+    write_csv(os.path.join(statistics_dir, "country_timeseries.csv"),
               country_abs, ["date"] + METRIC_ORDER)
-    write_csv(os.path.join(args.output_dir, "country_relative_timeseries.csv"),
+    write_csv(os.path.join(statistics_dir, "country_relative_timeseries.csv"),
               country_rel, ["date"] + REL_ORDER)
 
     snapshot_date = snapshot_label(country_abs)
@@ -721,29 +722,30 @@ def main() -> None:
         return FEDERAL_DISTRICTS.get(rid, rid), "district", "", ""
 
     region_rows, region_tidy = build_tables(regions, region_meta, snapshot_date)
-    write_csv(os.path.join(args.output_dir, "regions_latest.csv"),
+    write_csv(os.path.join(regions_dir, "regions_latest.csv"),
               region_rows,
               ["region_id", "name", "level", "parent", "parent_name", "date"] + ALL_METRIC_ORDER)
-    write_csv(os.path.join(args.output_dir, "regions_timeseries.csv"),
+    write_csv(os.path.join(regions_dir, "regions_timeseries.csv"),
               region_tidy,
               ["region_id", "name", "level", "date", "metric", "value"])
 
     # ---- federal districts ----
     district_rows, district_tidy = build_tables(districts, district_meta, snapshot_date)
-    write_csv(os.path.join(args.output_dir, "federal_districts_latest.csv"),
+    write_csv(os.path.join(districts_dir, "federal_districts_latest.csv"),
               district_rows,
               ["region_id", "name", "level", "date"] + ALL_METRIC_ORDER)
-    write_csv(os.path.join(args.output_dir, "federal_districts_timeseries.csv"),
+    write_csv(os.path.join(districts_dir, "federal_districts_timeseries.csv"),
               district_tidy,
               ["region_id", "name", "level", "date", "metric", "value"])
 
     # ---- charts ----
-    build_charts(country_abs, country_rel, region_rows, data, root, args.output_dir)
+    build_charts(country_abs, country_rel, region_rows, data, root,
+                 statistics_dir, regions_dir)
     if not args.no_maps:
         try:
             geo, mode = load_map_geojson(args.map_source, args.country,
                                          args.geojson, args.geojson_url, args.geojson_cache)
-            unmatched = build_maps(region_rows, args.output_dir, geo, mode)
+            unmatched = build_maps(region_rows, regions_dir, geo, mode)
             if unmatched:
                 print(f"Regions not shown as polygons on the '{mode}' map: "
                       f"{', '.join(unmatched)}")
@@ -755,7 +757,7 @@ def main() -> None:
     if skipped:
         print(f"Skipped {len(skipped)} unknown entries: {', '.join(sorted(skipped))}")
     print(f"Snapshot date: {snapshot_date}")
-    print(f"Written to: {os.path.abspath(args.output_dir)}")
+    print(f"Written to: {os.path.abspath(out_root)}")
 
 
 if __name__ == "__main__":
