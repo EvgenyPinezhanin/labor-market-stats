@@ -525,7 +525,7 @@ def _line_to_polygon(feature):
                 "geometry": {"type": "Polygon", "coordinates": [ring]}}
 
 
-def build_maps(region_rows, regions_dir, geo, mode):
+def build_maps(region_rows, maps_dir, geo, mode):
     """Build the two choropleth maps. Returns region names not shown as polygons."""
     try:
         import plotly.graph_objects as go
@@ -624,7 +624,7 @@ def build_maps(region_rows, regions_dir, geo, mode):
                         projection_type="natural earth")
         fig.update_layout(title=f"{title} ({snapshot_label(region_rows)})",
                           margin=dict(l=0, r=0, t=40, b=0))
-        fig.write_html(os.path.join(regions_dir, fname), include_plotlyjs="cdn")
+        fig.write_html(os.path.join(maps_dir, fname), include_plotlyjs="cdn")
 
     return sorted(set(unmatched))
 
@@ -676,9 +676,10 @@ def main() -> None:
     root = COUNTRY_ROOTS[args.country]
     out_root = os.path.join(args.output_dir, COUNTRY_FOLDER[args.country])
     statistics_dir = os.path.join(out_root, "statistics")
+    maps_dir = os.path.join(statistics_dir, "maps")
     districts_dir = os.path.join(out_root, "federal_districts")
     regions_dir = os.path.join(out_root, "regions")
-    for d in (statistics_dir, districts_dir, regions_dir):
+    for d in (statistics_dir, maps_dir, districts_dir, regions_dir):
         os.makedirs(d, exist_ok=True)
 
     try:
@@ -752,7 +753,7 @@ def main() -> None:
         try:
             geo, mode = load_map_geojson(args.map_source, args.country,
                                          args.geojson, args.geojson_url, args.geojson_cache)
-            unmatched = build_maps(region_rows, regions_dir, geo, mode)
+            unmatched = build_maps(region_rows, maps_dir, geo, mode)
             if unmatched:
                 print(f"Regions not shown as polygons on the '{mode}' map: "
                       f"{', '.join(unmatched)}")
