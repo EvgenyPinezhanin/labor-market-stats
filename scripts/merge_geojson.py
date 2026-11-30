@@ -74,6 +74,28 @@ def _collect(base, hhru):
     return base_features, territories, cities
 
 
+def _align_to_base(base_features, territories, tol=0.05):
+    """Snap the new territories onto the base map's borders (base is reference).
+
+    For each territory that touches the base, drop the overlap and fill the seam
+    so the territory adopts the base's edge instead of leaving a gap/overlap.
+    """
+    base_union = unary_union([shape(f["geometry"]) for f in base_features])
+    out = []
+    for t in territories:
+        g = shape(t["geometry"])
+        adjacent = (g.intersection(base_union).area > 0
+                    or g.buffer(tol).intersection(base_union).area > 0.01)
+        if adjacent:
+            cleaned = g.difference(base_union)
+            gap = (g.buffer(tol).intersection(base_union.buffer(tol))
+                   .difference(base_union).difference(g))
+            g = cleaned.union(gap)
+        out.append({"type": "Feature", "properties": t["properties"],
+                    "geometry": mapping(g)})
+    return out
+
+
 def _fill_holes(items):
     """Assign tiny gap-slivers (holes of the union) to the adjacent region."""
     union = unary_union([g for _, g in items])
@@ -104,6 +126,7 @@ def main() -> None:
         hhru = json.load(fh)
 
     base_features, territories, cities = _collect(base, hhru)
+    territories = _align_to_base(base_features, territories)
     poly_fc = {"type": "FeatureCollection",
                "features": base_features + territories}
 
