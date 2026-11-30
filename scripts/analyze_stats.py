@@ -230,13 +230,14 @@ def load_map_geojson(source, country, geojson_file, geojson_url, cache_path):
     if geojson_file:
         print(f"Map source: geojson (file {geojson_file})")
         return _read_json(geojson_file), "geojson"
-    local_default = os.path.join(GEOJSON_DIR, "russia_regions.geojson")
+    local_default = os.path.join(GEOJSON_DIR, "russia_regions_full.geojson")
+    local_fallback = os.path.join(GEOJSON_DIR, "russia_regions.geojson")
     if geojson_url:
         print(f"Map source: geojson (fetch {geojson_url})")
         geo = _fetch_json(geojson_url)
         _write_json(cache_path or local_default, geo)
         return geo, "geojson"
-    for cand in (cache_path, local_default):
+    for cand in (cache_path, local_default, local_fallback):
         if cand and os.path.exists(cand):
             print(f"Map source: geojson (local {cand})")
             return _read_json(cand), "geojson"
