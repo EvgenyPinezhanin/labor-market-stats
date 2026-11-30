@@ -630,12 +630,12 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
                  and normalize_region(r["name"]) not in marker_norms]
 
     metrics = (
-        ("vacancies", "YlOrRd", "Вакансии"),
         ("hhindex", "Viridis_r", "hh.индекс"),
         ("resumes", "Blues", "Резюме"),
+        ("vacancies", "YlOrRd", "Вакансии"),
     )
 
-    def metric_scale(field, scale):
+    def metric_scale(field, scale, label):
         poly_z = [r.get(field) for r, _ in matched]
         city_z = [r.get(field) for r, _ in extras]
         vals = [v for v in poly_z + city_z if v is not None]
@@ -654,13 +654,22 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
             # a string colorscale when applied via restyle, which inverted it.
             colorscale = pcolors.get_colorscale(scale)
             colorbar = dict(title=field)
-        return poly_z, city_z, zmin, zmax, colorscale, colorbar
 
-    field0, scale0, _label0 = metrics[0]
-    poly_z0, city_z0, zmin0, zmax0, cs0, cb0 = metric_scale(field0, scale0)
+        def one(r):
+            v = r.get(field)
+            vs = "" if v is None else f"{v:g}"
+            return f"<b>{r['name']}</b><br>{label}: {vs}"
+        region_texts = [one(r) for r, _ in matched]
+        city_texts = [one(r) for r, _ in extras]
+        return (poly_z, city_z, zmin, zmax, colorscale, colorbar,
+                region_texts, city_texts)
 
-    # One choropleth trace (geojson embedded once) + one set of city markers
-    # (coloured by the active metric; hover lists all three values).
+    field0, scale0, label0 = metrics[0]
+    (poly_z0, city_z0, zmin0, zmax0, cs0, cb0,
+     region_texts0, city_texts0) = metric_scale(field0, scale0, label0)
+
+    # One choropleth trace (geojson embedded once) + one set of city markers.
+    # Both use text+hoverinfo so the tooltip shows only the active metric.
     fig = go.Figure()
     if matched:
         fig.add_trace(go.Choropleth(
@@ -669,18 +678,12 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
             z=poly_z0,
             featureidkey="properties.name", colorscale=cs0,
             zmin=zmin0, zmax=zmax0, colorbar=cb0,
-            hovertemplate="<b>%{location}</b><br>%{z}<extra></extra>",
+            text=region_texts0, hoverinfo="text",
         ))
     if extras:
         fig.add_trace(go.Scattergeo(
             lat=[pt[0] for _, pt in extras], lon=[pt[1] for _, pt in extras],
-            customdata=[[r["name"], r.get("vacancies"), r.get("resumes"), r.get("hhindex")]
-                        for r, _ in extras],
-            hovertemplate=("<b>%{customdata[0]}</b><br>"
-                           "вакансии: %{customdata[1]}<br>"
-                           "резюме: %{customdata[2]}<br>"
-                           "hh.индекс: %{customdata[3]}<extra></extra>"),
-            mode="markers",
+            text=city_texts0, hoverinfo="text", mode="markers",
             marker=dict(size=11, color=city_z0, colorscale=cs0,
                         cmin=zmin0, cmax=zmax0,
                         line=dict(width=1, color="black"), showscale=False),
@@ -692,17 +695,19 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
 
     has_markers = bool(extras)
     targets = [0, 1] if has_markers else [0]
-    # Dropdown restyles both traces: the choropleth via z/colorscale and the
-    # markers via marker.*. restyle applies each attribute only where it exists.
+    # Dropdown restyles both traces: the choropleth via z/colorscale, the markers
+    # via marker.*, and the tooltips via text (distributed per trace index).
     buttons = []
     for field, scale, label in metrics:
-        poly_z, city_z, zmin, zmax, colorscale, colorbar = metric_scale(field, scale)
+        (poly_z, city_z, zmin, zmax, colorscale, colorbar,
+         region_texts, city_texts) = metric_scale(field, scale, label)
         update = {
             "z": [poly_z],
             "colorscale": [colorscale],
             "zmin": [zmin],
             "zmax": [zmax],
             "colorbar": [colorbar],
+            "text": [region_texts, city_texts] if has_markers else [region_texts],
         }
         if has_markers:
             update.update({
