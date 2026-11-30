@@ -710,8 +710,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="base output directory (default: repo analysis/)")
     parser.add_argument("--areas", default=None,
                         help="raw /areas JSON (default: newest data/areas_*.json)")
-    parser.add_argument("--map-source", choices=("hhru", "geojson"), default="hhru",
-                        help="map source: 'hhru' (stats.hh.ru map) or 'geojson' (external)")
+    parser.add_argument("--map-source", choices=("hhru", "geojson"), default="geojson",
+                        help="map source: 'geojson' (merged regions+cities, default) "
+                             "or 'hhru' (stats.hh.ru map)")
     parser.add_argument("--geojson", default=None,
                         help="local GeoJSON file (for --map-source geojson)")
     parser.add_argument("--geojson-url", default=None,
