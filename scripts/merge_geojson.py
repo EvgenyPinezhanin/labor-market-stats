@@ -39,14 +39,23 @@ DEFAULT_TOLERANCE = 0.02  # degrees (~2.2 km) — plenty at country scale
 
 
 def simplify_feature(feature, tolerance):
-    """Simplify a polygon feature; points are returned untouched."""
+    """Simplify a polygon feature; points are returned untouched.
+
+    Self-intersecting (invalid) base polygons are repaired with buffer(0) first
+    so adjacent regions don't overlap or leave slivers at high zoom.
+    """
     geom = feature.get("geometry") or {}
     if geom.get("type") not in ("Polygon", "MultiPolygon"):
         return feature
-    simplified = shape(geom).simplify(tolerance, preserve_topology=True)
-    if simplified.is_empty:
+    poly = shape(geom)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.is_empty:
         return feature
-    return {**feature, "geometry": mapping(simplified)}
+    poly = poly.simplify(tolerance, preserve_topology=True)
+    if poly.is_empty:
+        return feature
+    return {**feature, "geometry": mapping(poly)}
 
 
 def count_points(feature) -> int:

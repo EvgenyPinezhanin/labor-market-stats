@@ -558,8 +558,11 @@ def hhindex_scale(zmax: float):
     return pts
 
 
-def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
-    """Build the two choropleth maps. Returns region names not shown as polygons."""
+def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
+    """Build one combined choropleth map (all metrics + dropdown) into out_path.
+
+    Returns region names not shown as polygons.
+    """
     try:
         import plotly.graph_objects as go
     except ImportError:
@@ -626,107 +629,94 @@ def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
                  and normalize_region(r["name"]) not in marker_norms]
 
     metrics = (
-        ("vacancies", "Вакансии по регионам", "regions_map_vacancies.html", "YlOrRd", "Вакансии"),
-        ("hhindex", "hh.индекс (конкуренция) по регионам", "regions_map_hhindex.html", "Viridis_r", "hh.индекс"),
-        ("resumes", "Резюме по регионам", "regions_map_resumes.html", "Blues", "Резюме"),
+        ("vacancies", "YlOrRd", "Вакансии"),
+        ("hhindex", "Viridis_r", "hh.индекс"),
+        ("resumes", "Blues", "Резюме"),
     )
 
-    def metric_data(field, scale):
-        locs, z, hover = [], [], []
-        for r, gname in matched:
-            v = r.get(field)
-            if v is None:
-                continue
-            locs.append(gname)
-            z.append(v)
-            label = f"<br>{hhindex_category(v)}" if field == "hhindex" else ""
-            hover.append(f"<b>{r['name']}</b><br>{field}: {v}{label}")
-        ex = [(r, pt) for r, pt in extras if r.get(field) is not None]
-        exz = [r.get(field) for r, _ in ex]
-        # Include city markers in the scale range too, so a marker whose value
-        # exceeds every polygon is not clamped to the largest polygon's colour.
-        scale_z = z + exz
+    def metric_scale(field, scale):
+        poly_z = [r.get(field) for r, _ in matched]
+        city_z = [r.get(field) for r, _ in extras]
+        vals = [v for v in poly_z + city_z if v is not None]
         if field == "hhindex":
             # Continuous gradient anchored to the category thresholds; fixed
             # 0..max(12, data) domain so 12 and 20 stay distinct colours.
             zmin = 0.0
-            zmax = max(12.0, max(scale_z)) if scale_z else 12.0
+            zmax = max(12.0, max(vals)) if vals else 12.0
             colorscale = hhindex_scale(zmax)
             colorbar = dict(title=field, tickvals=[0, 2, 4, 8, 12],
                             ticktext=["0", "2", "4", "8", "≥12"])
         else:
-            zmin = min(scale_z) if scale_z else None
-            zmax = max(scale_z) if scale_z else None
+            zmin = min(vals) if vals else None
+            zmax = max(vals) if vals else None
             colorscale = scale
             colorbar = dict(title=field)
-        return locs, z, hover, ex, exz, zmin, zmax, colorscale, colorbar
+        return poly_z, zmin, zmax, colorscale, colorbar
 
-    def add_metric_traces(fig, field, scale):
-        locs, z, hover, ex, exz, zmin, zmax, colorscale, colorbar = metric_data(field, scale)
-        indices = []
-        if locs:
-            fig.add_trace(go.Choropleth(
-                geojson=plot_geo, locations=locs, z=z,
-                featureidkey="properties.name", colorscale=colorscale,
-                zmin=zmin, zmax=zmax, colorbar=colorbar,
-                text=hover, hoverinfo="text",
-            ))
-            indices.append(len(fig.data) - 1)
-        if ex:
-            fig.add_trace(go.Scattergeo(
-                lat=[pt[0] for _, pt in ex], lon=[pt[1] for _, pt in ex],
-                text=[f"<b>{r['name']}</b><br>{field}: {r.get(field)}"
-                      + (f"<br>{hhindex_category(r.get(field))}" if field == "hhindex" else "")
-                      for r, _ in ex],
-                hoverinfo="text", mode="markers",
-                marker=dict(size=13, color=exz, colorscale=colorscale,
-                            cmin=zmin, cmax=zmax,
-                            line=dict(width=1, color="black"), showscale=False),
-            ))
-            indices.append(len(fig.data) - 1)
-        return indices
+    def hover_tmpl(label):
+        return f"<b>%{{location}}</b><br>{label}: %{{z}}<extra></extra>"
+
+    field0, scale0, label0 = metrics[0]
+    poly_z0, zmin0, zmax0, cs0, cb0 = metric_scale(field0, scale0)
+
+    # One single choropleth trace (geojson embedded once) + one neutral set of
+    # city markers whose hover shows all three values.
+    fig = go.Figure()
+    if matched:
+        fig.add_trace(go.Choropleth(
+            geojson=plot_geo,
+            locations=[gname for _, gname in matched],
+            z=poly_z0,
+            featureidkey="properties.name", colorscale=cs0,
+            zmin=zmin0, zmax=zmax0, colorbar=cb0,
+            hovertemplate=hover_tmpl(label0),
+        ))
+    if extras:
+        fig.add_trace(go.Scattergeo(
+            lat=[pt[0] for _, pt in extras], lon=[pt[1] for _, pt in extras],
+            customdata=[[r["name"], r.get("vacancies"), r.get("resumes"), r.get("hhindex")]
+                        for r, _ in extras],
+            hovertemplate=("<b>%{customdata[0]}</b><br>"
+                           "вакансии: %{customdata[1]}<br>"
+                           "резюме: %{customdata[2]}<br>"
+                           "hh.индекс: %{customdata[3]}<extra></extra>"),
+            mode="markers",
+            marker=dict(size=11, color="#222222", line=dict(width=1, color="white")),
+            showlegend=False,
+        ))
+
+    if not fig.data:
+        return sorted(set(unmatched))
+
+    # Dropdown switches the choropleth (trace 0) via restyle. Values are wrapped
+    # in one-element lists so restyle assigns them to trace 0 as whole values.
+    buttons = []
+    for field, scale, label in metrics:
+        poly_z, zmin, zmax, colorscale, colorbar = metric_scale(field, scale)
+        buttons.append(dict(
+            label=label,
+            method="restyle",
+            args=[{
+                "z": [poly_z],
+                "colorscale": [colorscale],
+                "zmin": [zmin],
+                "zmax": [zmax],
+                "colorbar": [colorbar],
+                "hovertemplate": [hover_tmpl(label)],
+            }, [0]],
+        ))
 
     snap = snapshot_label(region_rows)
-
-    # One standalone file per metric.
-    for field, title, fname, scale, _label in metrics:
-        fig = go.Figure()
-        if not add_metric_traces(fig, field, scale):
-            continue
-        fig.update_geos(fitbounds="locations", visible=False,
-                        projection_type="natural earth")
-        fig.update_layout(title=f"{title}{title_suffix} ({snap})",
-                          margin=dict(l=0, r=0, t=40, b=0))
-        fig.write_html(os.path.join(maps_dir, fname), include_plotlyjs="cdn")
-
-    # Combined file: one figure with a dropdown to switch between the metrics.
-    fig = go.Figure()
-    per_metric = [add_metric_traces(fig, field, scale)
-                  for field, title, fname, scale, _label in metrics]
-    if fig.data:
-        for i, indices in enumerate(per_metric):
-            for ti in indices:
-                fig.data[ti].visible = (i == 0)
-        buttons = []
-        for i, (field, title, fname, scale, label) in enumerate(metrics):
-            visible = [False] * len(fig.data)
-            for ti in per_metric[i]:
-                visible[ti] = True
-            buttons.append(dict(
-                label=label,
-                method="update",
-                args=[{"visible": visible},
-                      {"title": f"{title}{title_suffix} ({snap})"}],
-            ))
-        fig.update_geos(fitbounds="locations", visible=False,
-                        projection_type="natural earth")
-        fig.update_layout(
-            title=f"{metrics[0][1]}{title_suffix} ({snap})",
-            updatemenus=[dict(buttons=buttons, direction="down", showactive=True,
-                              x=0.0, y=1.12, xanchor="left", yanchor="top")],
-            margin=dict(l=0, r=0, t=70, b=0),
-        )
-        fig.write_html(os.path.join(maps_dir, "regions_map.html"), include_plotlyjs="cdn")
+    fig.update_geos(fitbounds="locations", visible=False,
+                    projection_type="natural earth")
+    fig.update_layout(
+        title=dict(text=f"Карта регионов{title_suffix} ({snap})", x=0.0, xanchor="left"),
+        updatemenus=[dict(buttons=buttons, direction="down", showactive=True,
+                          x=0.5, y=1.15, xanchor="center", yanchor="top")],
+        margin=dict(l=0, r=0, t=80, b=0),
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    fig.write_html(out_path, include_plotlyjs="cdn")
 
     return sorted(set(unmatched))
 
@@ -779,10 +769,9 @@ def main() -> None:
     root = COUNTRY_ROOTS[args.country]
     out_root = os.path.join(args.output_dir, COUNTRY_FOLDER[args.country])
     statistics_dir = os.path.join(out_root, "statistics")
-    maps_dir = os.path.join(statistics_dir, "maps")
     districts_dir = os.path.join(out_root, "federal_districts")
     regions_dir = os.path.join(out_root, "regions")
-    for d in (statistics_dir, maps_dir, districts_dir, regions_dir):
+    for d in (args.output_dir, statistics_dir, districts_dir, regions_dir):
         os.makedirs(d, exist_ok=True)
 
     try:
@@ -856,17 +845,17 @@ def main() -> None:
         try:
             geo, mode = load_map_geojson(args.map_source, args.country,
                                          args.geojson, args.geojson_url, args.geojson_cache)
-            unmatched = build_maps(region_rows, maps_dir, geo, mode)
+            world_path = os.path.join(args.output_dir, "world.html")
+            unmatched = build_maps(region_rows, world_path, geo, mode)
             if unmatched:
                 print(f"Regions not shown as polygons on the '{mode}' map: "
                       f"{', '.join(unmatched)}")
 
-            # IT-only maps (profarea 11) go into a separate maps/it/ folder.
-            it_maps_dir = os.path.join(maps_dir, "it")
-            os.makedirs(it_maps_dir, exist_ok=True)
+            # IT-only map (profarea 11) at the country level as world_it.html.
             it_metrics = {rid: region_metrics(data[rid], "11") for rid in regions}
             it_rows, _ = build_tables(it_metrics, region_meta, snapshot_date)
-            build_maps(it_rows, it_maps_dir, geo, mode, title_suffix=" — ИТ")
+            world_it_path = os.path.join(args.output_dir, "world_it.html")
+            build_maps(it_rows, world_it_path, geo, mode, title_suffix=" — ИТ")
         except Exception as exc:  # noqa: BLE001
             print(f"Could not build maps ({exc}); skipping", file=sys.stderr)
 
