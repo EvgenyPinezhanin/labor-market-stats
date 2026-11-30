@@ -625,11 +625,13 @@ def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
                  if not geo_by_norm.get(normalize_region(r["name"]))
                  and normalize_region(r["name"]) not in marker_norms]
 
-    for field, title, fname, scale in (
-        ("vacancies", "Вакансии по регионам", "regions_map_vacancies.html", "YlOrRd"),
-        ("hhindex", "hh.индекс (конкуренция) по регионам", "regions_map_hhindex.html", "Viridis_r"),
-        ("resumes", "Резюме по регионам", "regions_map_resumes.html", "Blues"),
-    ):
+    metrics = (
+        ("vacancies", "Вакансии по регионам", "regions_map_vacancies.html", "YlOrRd", "Вакансии"),
+        ("hhindex", "hh.индекс (конкуренция) по регионам", "regions_map_hhindex.html", "Viridis_r", "hh.индекс"),
+        ("resumes", "Резюме по регионам", "regions_map_resumes.html", "Blues", "Резюме"),
+    )
+
+    def metric_data(field, scale):
         locs, z, hover = [], [], []
         for r, gname in matched:
             v = r.get(field)
@@ -639,14 +641,11 @@ def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
             z.append(v)
             label = f"<br>{hhindex_category(v)}" if field == "hhindex" else ""
             hover.append(f"<b>{r['name']}</b><br>{field}: {v}{label}")
-
         ex = [(r, pt) for r, pt in extras if r.get(field) is not None]
         exz = [r.get(field) for r, _ in ex]
         # Include city markers in the scale range too, so a marker whose value
-        # exceeds every polygon (e.g. Москва vs Московская область) is not
-        # clamped to the same top colour as the largest polygon.
+        # exceeds every polygon is not clamped to the largest polygon's colour.
         scale_z = z + exz
-
         if field == "hhindex":
             # Continuous gradient anchored to the category thresholds; fixed
             # 0..max(12, data) domain so 12 and 20 stay distinct colours.
@@ -660,8 +659,11 @@ def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
             zmax = max(scale_z) if scale_z else None
             colorscale = scale
             colorbar = dict(title=field)
+        return locs, z, hover, ex, exz, zmin, zmax, colorscale, colorbar
 
-        fig = go.Figure()
+    def add_metric_traces(fig, field, scale):
+        locs, z, hover, ex, exz, zmin, zmax, colorscale, colorbar = metric_data(field, scale)
+        indices = []
         if locs:
             fig.add_trace(go.Choropleth(
                 geojson=plot_geo, locations=locs, z=z,
@@ -669,6 +671,7 @@ def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
                 zmin=zmin, zmax=zmax, colorbar=colorbar,
                 text=hover, hoverinfo="text",
             ))
+            indices.append(len(fig.data) - 1)
         if ex:
             fig.add_trace(go.Scattergeo(
                 lat=[pt[0] for _, pt in ex], lon=[pt[1] for _, pt in ex],
@@ -680,13 +683,50 @@ def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
                             cmin=zmin, cmax=zmax,
                             line=dict(width=1, color="black"), showscale=False),
             ))
-        if not locs and not ex:
+            indices.append(len(fig.data) - 1)
+        return indices
+
+    snap = snapshot_label(region_rows)
+
+    # One standalone file per metric.
+    for field, title, fname, scale, _label in metrics:
+        fig = go.Figure()
+        if not add_metric_traces(fig, field, scale):
             continue
         fig.update_geos(fitbounds="locations", visible=False,
                         projection_type="natural earth")
-        fig.update_layout(title=f"{title}{title_suffix} ({snapshot_label(region_rows)})",
+        fig.update_layout(title=f"{title}{title_suffix} ({snap})",
                           margin=dict(l=0, r=0, t=40, b=0))
         fig.write_html(os.path.join(maps_dir, fname), include_plotlyjs="cdn")
+
+    # Combined file: one figure with a dropdown to switch between the metrics.
+    fig = go.Figure()
+    per_metric = [add_metric_traces(fig, field, scale)
+                  for field, title, fname, scale, _label in metrics]
+    if fig.data:
+        for i, indices in enumerate(per_metric):
+            for ti in indices:
+                fig.data[ti].visible = (i == 0)
+        buttons = []
+        for i, (field, title, fname, scale, label) in enumerate(metrics):
+            visible = [False] * len(fig.data)
+            for ti in per_metric[i]:
+                visible[ti] = True
+            buttons.append(dict(
+                label=label,
+                method="update",
+                args=[{"visible": visible},
+                      {"title": f"{title}{title_suffix} ({snap})"}],
+            ))
+        fig.update_geos(fitbounds="locations", visible=False,
+                        projection_type="natural earth")
+        fig.update_layout(
+            title=f"{metrics[0][1]}{title_suffix} ({snap})",
+            updatemenus=[dict(buttons=buttons, direction="down", showactive=True,
+                              x=0.0, y=1.12, xanchor="left", yanchor="top")],
+            margin=dict(l=0, r=0, t=70, b=0),
+        )
+        fig.write_html(os.path.join(maps_dir, "regions_map.html"), include_plotlyjs="cdn")
 
     return sorted(set(unmatched))
 
