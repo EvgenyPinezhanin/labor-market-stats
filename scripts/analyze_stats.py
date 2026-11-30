@@ -49,6 +49,14 @@ from common import (
 )
 
 COUNTRY_ROOTS = {"ru": "113", "kz": "40", "by": "16"}
+# currency symbol shown on the salary chart
+COUNTRY_CURRENCY = {"ru": "₽", "kz": "₸", "by": "Br"}
+# country code -> merged geojson asset (regions + city points)
+COUNTRY_GEOJSON = {
+    "ru": "russia_regions_full.geojson",
+    "kz": "kazakhstan_regions_full.geojson",
+    "by": "belarus_regions_full.geojson",
+}
 AREAS_URL = "https://api.hh.ru/areas"
 GEOJSON_URL = "https://raw.githubusercontent.com/codeforgermany/click_that_hood/main/public/data/russia.geojson"
 HHRU_MAP_URL = "https://stats.hh.ru/geo/{country}/mapGeo.json"
@@ -230,7 +238,10 @@ def load_map_geojson(source, country, geojson_file, geojson_url, cache_path):
     if geojson_file:
         print(f"Map source: geojson (file {geojson_file})")
         return _read_json(geojson_file), "geojson"
-    local_default = os.path.join(GEOJSON_DIR, "russia_regions_full.geojson")
+    local_default = os.path.join(
+        GEOJSON_DIR,
+        COUNTRY_GEOJSON.get(country.lower(), "russia_regions_full.geojson"),
+    )
     local_fallback = os.path.join(GEOJSON_DIR, "russia_regions.geojson")
     if geojson_url:
         print(f"Map source: geojson (fetch {geojson_url})")
@@ -314,7 +325,7 @@ def build_tables(entries: dict[str, dict[str, dict[str, float]]], meta, snapshot
 # charts
 # --------------------------------------------------------------------------- #
 def build_charts(country_abs, country_rel, region_rows, data, root,
-                 statistics_dir, regions_dir):
+                 statistics_dir, regions_dir, currency="₽"):
     try:
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
@@ -356,8 +367,8 @@ def build_charts(country_abs, country_rel, region_rows, data, root,
                              name="Предлагаемая (вакансии)", mode="lines+markers"))
     fig.add_trace(go.Scatter(x=dates, y=col(country_abs, "expected_salary"),
                              name="Ожидаемая (резюме)", mode="lines+markers"))
-    fig.update_layout(title="Медианные зарплаты по месяцам, ₽",
-                      xaxis_title="Месяц", yaxis_title="₽", hovermode="x unified")
+    fig.update_layout(title=f"Медианные зарплаты по месяцам, {currency}",
+                      xaxis_title="Месяц", yaxis_title=currency, hovermode="x unified")
     _write_html(fig, os.path.join(statistics_dir, "country_salary.html"))
 
     # 4. top regions by vacancies (top-level regions only)
@@ -558,8 +569,23 @@ def hhindex_scale(zmax: float):
     return pts
 
 
-def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
+def _key_of(props: dict, name_key: str = "name"):
+    """Matching key: (country, normalized name). Country is optional so the
+    same code serves single-country maps (country is None) and the combined map
+    (country is the ru/kz/by code)."""
+    nm = props.get(name_key)
+    if not nm:
+        return None
+    return (props.get("country"), normalize_region(nm))
+
+
+def build_maps(region_rows, out_path, geo, mode, title_suffix="",
+               country_meta=None, title=None):
     """Build one combined choropleth map (all metrics + dropdown) into out_path.
+
+    ``region_rows`` may span several countries (each row then carries a
+    ``country`` key that matches the feature's ``properties.country``);
+    ``country_meta`` adds per-country name labels and bold country outlines.
 
     Returns region names not shown as polygons.
     """
@@ -571,7 +597,7 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
         return []
 
     features = geo.get("features", [])
-    marker_by_norm = {}
+    marker_by_key = {}
     if mode == "hhru":
         # hh.ru map: regions are closed LineStrings (some longitudes > 180), cities
         # are Points. Convert rings to Polygons and shift longitudes into [-180, 180].
@@ -581,7 +607,7 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
                       if (f.get("properties") or {}).get("shape") == "Line"]
         for f in features:
             if (f.get("properties") or {}).get("shape") == "Marker":
-                marker_by_norm[normalize_region(f["properties"]["name"])] = _shift_feature(f, lon_shift)
+                marker_by_key[_key_of(f["properties"])] = _shift_feature(f, lon_shift)
         plot_geo = {"type": "FeatureCollection", "features": line_feats}
     else:
         # Plain GeoJSON: split polygons (regions) from points (cities) so the
@@ -590,44 +616,51 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
                       if (f.get("geometry") or {}).get("type") in ("Polygon", "MultiPolygon")]
         for f in features:
             if (f.get("geometry") or {}).get("type") == "Point":
-                nm = (f.get("properties") or {}).get("name")
-                if nm:
-                    marker_by_norm[normalize_region(nm)] = f
+                key = _key_of(f.get("properties") or {})
+                if key:
+                    marker_by_key[key] = f
         plot_geo = {"type": "FeatureCollection", "features": poly_feats}
 
-    geo_by_norm = {}
+    geo_by_key = {}
     for f in plot_geo["features"]:
-        nm = (f.get("properties") or {}).get("name")
-        if nm:
-            geo_by_norm[normalize_region(nm)] = nm
+        key = _key_of(f.get("properties") or {})
+        if key:
+            geo_by_key[key] = (f.get("properties") or {}).get("name")
 
     top = [r for r in region_rows if r.get("level") == 1]
     matched = []
     for r in top:
-        gname = geo_by_norm.get(normalize_region(r["name"]))
+        gname = geo_by_key.get(_key_of(r))
         if gname:
             matched.append((r, gname))
 
-    # Point markers: on the hhru map every city (Москва/СПб + millionniki) is a
-    # 'Marker' feature. Show all of them that carry data (only for hhru source).
+    # Point markers: city regions (Москва/СПб, облцентры, города респ. значения)
+    # are shown as markers when they have no polygon of their own.
     extras = []
-    marker_norms = set()
-    if marker_by_norm:
+    matched_keys = set()
+    if marker_by_key:
         for r in region_rows:
-            if geo_by_norm.get(normalize_region(r["name"])):
+            key = _key_of(r)
+            if key in geo_by_key:
                 continue  # already covered by a polygon
-            feat = marker_by_norm.get(normalize_region(r["name"]))
+            feat = marker_by_key.get(key)
             if not feat:
                 continue
             pt = _point_latlon(feat)
             if pt:
                 extras.append((r, pt))
-                marker_norms.add(normalize_region(r["name"]))
+                matched_keys.add(key)
+
+    # A marker colour runs through a colorscale array, which plotly cannot mix
+    # with nulls; keep only cities that carry every map metric (on the IT map
+    # this simply drops cities without IT data).
+    _fields = ("hhindex", "resumes", "vacancies")
+    extras = [(r, pt) for r, pt in extras
+              if all(r.get(field) is not None for field in _fields)]
 
     # Regions shown neither as polygons nor as marker points.
     unmatched = [r["name"] for r in top
-                 if not geo_by_norm.get(normalize_region(r["name"]))
-                 and normalize_region(r["name"]) not in marker_norms]
+                 if _key_of(r) not in geo_by_key and _key_of(r) not in matched_keys]
 
     metrics = (
         ("hhindex", "Viridis_r", "hh.индекс"),
@@ -693,6 +726,40 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
     if not fig.data:
         return sorted(set(unmatched))
 
+    # Combined map only: bold country outlines and semi-transparent country
+    # labels. Added after the two data traces, so the dropdown targets [0, 1]
+    # still address the choropleth and the city markers.
+    if country_meta:
+        for meta in country_meta.values():
+            rings = meta.get("outline") or []
+            if not rings:
+                continue
+            lat: list = []
+            lon: list = []
+            for ring in rings:
+                for la, lo in ring:
+                    lat.append(la)
+                    lon.append(lo)
+                lat.append(None)
+                lon.append(None)
+            fig.add_trace(go.Scattergeo(
+                lat=lat, lon=lon, mode="lines", hoverinfo="skip",
+                line=dict(color="rgba(40,40,40,0.75)", width=2.5),
+                showlegend=False,
+            ))
+        for meta in country_meta.values():
+            anchor = meta.get("anchor")
+            label = meta.get("label")
+            if not anchor or not label:
+                continue
+            fig.add_trace(go.Scattergeo(
+                lat=[anchor[0]], lon=[anchor[1]], mode="text",
+                text=[label], hoverinfo="skip",
+                textfont=dict(size=20, color="rgba(30,30,30,0.42)",
+                              family="Arial, sans-serif"),
+                showlegend=False,
+            ))
+
     has_markers = bool(extras)
     targets = [0, 1] if has_markers else [0]
     # Dropdown restyles both traces: the choropleth via z/colorscale, the markers
@@ -721,8 +788,9 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
     snap = snapshot_label(region_rows)
     fig.update_geos(fitbounds="locations", visible=False,
                     projection_type="natural earth")
+    title_text = title or f"Карта регионов{title_suffix} ({snap})"
     fig.update_layout(
-        title=dict(text=f"Карта регионов{title_suffix} ({snap})",
+        title=dict(text=title_text,
                    x=0.5, xanchor="center"),
         updatemenus=[dict(buttons=buttons, direction="down", showactive=True,
                           x=0.0, y=1.15, xanchor="left", yanchor="top")],
@@ -739,9 +807,55 @@ def snapshot_label(country_rows) -> str:
     return max(dates) if dates else ""
 
 
-# --------------------------------------------------------------------------- #
-# main
-# --------------------------------------------------------------------------- #
+def _region_meta_fn(area_map):
+    def region_meta(rid):
+        info = area_map.get(rid, {})
+        parent = info.get("parent_id")
+        parent_name = area_map.get(parent, {}).get("name", "") if parent else ""
+        return info.get("name", rid), info.get("level"), parent, parent_name
+    return region_meta
+
+
+def _district_meta_fn(rid):
+    return FEDERAL_DISTRICTS.get(rid, rid), "district", "", ""
+
+
+def collect_regions(data, root, area_map, snapshot_date):
+    """Split a country's stats into regions/federal districts and build rows.
+
+    Reused by ``main`` (per-country CSVs/maps) and by ``build_world_map.py``
+    (the combined multi-country map), so both see exactly the same region set.
+    """
+    known = set(area_map)
+    has_hierarchy = len(known) > 50
+    regions: dict[str, dict[str, dict[str, float]]] = {}
+    districts: dict[str, dict[str, dict[str, float]]] = {}
+    skipped: list[str] = []
+    for rid, obj in data.items():
+        if rid == root:
+            continue
+        if rid in FEDERAL_DISTRICTS:
+            districts[rid] = region_metrics(obj)
+        elif has_hierarchy and rid not in known:
+            skipped.append(rid)
+        else:
+            regions[rid] = region_metrics(obj)
+
+    region_meta = _region_meta_fn(area_map)
+    region_rows, region_tidy = build_tables(regions, region_meta, snapshot_date)
+    district_rows, district_tidy = build_tables(districts, _district_meta_fn, snapshot_date)
+    return {
+        "regions": regions,
+        "districts": districts,
+        "skipped": skipped,
+        "region_meta": region_meta,
+        "region_rows": region_rows,
+        "region_tidy": region_tidy,
+        "district_rows": district_rows,
+        "district_tidy": district_tidy,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Analyze hh.ru career-stats JSON.")
     parser.add_argument("--input", default=None,
@@ -809,32 +923,17 @@ def main() -> None:
 
     snapshot_date = snapshot_label(country_abs)
 
-    # ---- regions (known areas, excluding the country root) ----
-    known = set(area_map)
-    has_hierarchy = len(known) > 50
-    regions: dict[str, dict[str, dict[str, float]]] = {}
-    districts: dict[str, dict[str, dict[str, float]]] = {}
-    skipped: list[str] = []
-    for rid, obj in data.items():
-        if rid == root:
-            continue
-        if rid in FEDERAL_DISTRICTS:
-            districts[rid] = region_metrics(obj)
-        elif has_hierarchy and rid not in known:
-            skipped.append(rid)
-        else:
-            regions[rid] = region_metrics(obj)
+    # ---- regions (known areas, excluding the country root) & federal districts ----
+    collected = collect_regions(data, root, area_map, snapshot_date)
+    regions = collected["regions"]
+    districts = collected["districts"]
+    skipped = collected["skipped"]
+    region_meta = collected["region_meta"]
+    region_rows = collected["region_rows"]
+    region_tidy = collected["region_tidy"]
+    district_rows = collected["district_rows"]
+    district_tidy = collected["district_tidy"]
 
-    def region_meta(rid):
-        info = area_map.get(rid, {})
-        parent = info.get("parent_id")
-        parent_name = area_map.get(parent, {}).get("name", "") if parent else ""
-        return info.get("name", rid), info.get("level"), parent, parent_name
-
-    def district_meta(rid):
-        return FEDERAL_DISTRICTS.get(rid, rid), "district", "", ""
-
-    region_rows, region_tidy = build_tables(regions, region_meta, snapshot_date)
     write_csv(os.path.join(regions_dir, "regions_latest.csv"),
               region_rows,
               ["region_id", "name", "level", "parent", "parent_name", "date"] + ALL_METRIC_ORDER)
@@ -843,7 +942,6 @@ def main() -> None:
               ["region_id", "name", "level", "date", "metric", "value"])
 
     # ---- federal districts ----
-    district_rows, district_tidy = build_tables(districts, district_meta, snapshot_date)
     write_csv(os.path.join(districts_dir, "federal_districts_latest.csv"),
               district_rows,
               ["region_id", "name", "level", "date"] + ALL_METRIC_ORDER)
@@ -853,22 +951,23 @@ def main() -> None:
 
     # ---- charts ----
     build_charts(country_abs, country_rel, region_rows, data, root,
-                 statistics_dir, regions_dir)
+                 statistics_dir, regions_dir,
+                 currency=COUNTRY_CURRENCY.get(args.country, "₽"))
     if not args.no_maps:
         try:
             geo, mode = load_map_geojson(args.map_source, args.country,
                                          args.geojson, args.geojson_url, args.geojson_cache)
-            world_path = os.path.join(args.output_dir, "world.html")
-            unmatched = build_maps(region_rows, world_path, geo, mode)
+            map_path = os.path.join(out_root, "map.html")
+            unmatched = build_maps(region_rows, map_path, geo, mode)
             if unmatched:
                 print(f"Regions not shown as polygons on the '{mode}' map: "
                       f"{', '.join(unmatched)}")
 
-            # IT-only map (profarea 11) at the country level as world_it.html.
+            # IT-only map (profarea 11) next to the full one.
             it_metrics = {rid: region_metrics(data[rid], "11") for rid in regions}
             it_rows, _ = build_tables(it_metrics, region_meta, snapshot_date)
-            world_it_path = os.path.join(args.output_dir, "world_it.html")
-            build_maps(it_rows, world_it_path, geo, mode, title_suffix=" — ИТ")
+            map_it_path = os.path.join(out_root, "map_it.html")
+            build_maps(it_rows, map_it_path, geo, mode, title_suffix=" — ИТ")
         except Exception as exc:  # noqa: BLE001
             print(f"Could not build maps ({exc}); skipping", file=sys.stderr)
 
