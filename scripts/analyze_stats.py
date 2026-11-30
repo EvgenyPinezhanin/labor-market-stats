@@ -564,6 +564,7 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
     Returns region names not shown as polygons.
     """
     try:
+        import plotly.colors as pcolors
         import plotly.graph_objects as go
     except ImportError:
         print("plotly is not installed; skipping maps", file=sys.stderr)
@@ -649,18 +650,17 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
         else:
             zmin = min(vals) if vals else None
             zmax = max(vals) if vals else None
-            colorscale = scale
+            # Expand the named scale to an RGB array: plotly.js does not expand
+            # a string colorscale when applied via restyle, which inverted it.
+            colorscale = pcolors.get_colorscale(scale)
             colorbar = dict(title=field)
-        return poly_z, zmin, zmax, colorscale, colorbar
+        return poly_z, city_z, zmin, zmax, colorscale, colorbar
 
-    def hover_tmpl(label):
-        return f"<b>%{{location}}</b><br>{label}: %{{z}}<extra></extra>"
+    field0, scale0, _label0 = metrics[0]
+    poly_z0, city_z0, zmin0, zmax0, cs0, cb0 = metric_scale(field0, scale0)
 
-    field0, scale0, label0 = metrics[0]
-    poly_z0, zmin0, zmax0, cs0, cb0 = metric_scale(field0, scale0)
-
-    # One single choropleth trace (geojson embedded once) + one neutral set of
-    # city markers whose hover shows all three values.
+    # One choropleth trace (geojson embedded once) + one set of city markers
+    # (coloured by the active metric; hover lists all three values).
     fig = go.Figure()
     if matched:
         fig.add_trace(go.Choropleth(
@@ -669,7 +669,7 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
             z=poly_z0,
             featureidkey="properties.name", colorscale=cs0,
             zmin=zmin0, zmax=zmax0, colorbar=cb0,
-            hovertemplate=hover_tmpl(label0),
+            hovertemplate="<b>%{location}</b><br>%{z}<extra></extra>",
         ))
     if extras:
         fig.add_trace(go.Scattergeo(
@@ -681,39 +681,47 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix=""):
                            "резюме: %{customdata[2]}<br>"
                            "hh.индекс: %{customdata[3]}<extra></extra>"),
             mode="markers",
-            marker=dict(size=11, color="#222222", line=dict(width=1, color="white")),
+            marker=dict(size=11, color=city_z0, colorscale=cs0,
+                        cmin=zmin0, cmax=zmax0,
+                        line=dict(width=1, color="black"), showscale=False),
             showlegend=False,
         ))
 
     if not fig.data:
         return sorted(set(unmatched))
 
-    # Dropdown switches the choropleth (trace 0) via restyle. Values are wrapped
-    # in one-element lists so restyle assigns them to trace 0 as whole values.
+    has_markers = bool(extras)
+    targets = [0, 1] if has_markers else [0]
+    # Dropdown restyles both traces: the choropleth via z/colorscale and the
+    # markers via marker.*. restyle applies each attribute only where it exists.
     buttons = []
     for field, scale, label in metrics:
-        poly_z, zmin, zmax, colorscale, colorbar = metric_scale(field, scale)
-        buttons.append(dict(
-            label=label,
-            method="restyle",
-            args=[{
-                "z": [poly_z],
-                "colorscale": [colorscale],
-                "zmin": [zmin],
-                "zmax": [zmax],
-                "colorbar": [colorbar],
-                "hovertemplate": [hover_tmpl(label)],
-            }, [0]],
-        ))
+        poly_z, city_z, zmin, zmax, colorscale, colorbar = metric_scale(field, scale)
+        update = {
+            "z": [poly_z],
+            "colorscale": [colorscale],
+            "zmin": [zmin],
+            "zmax": [zmax],
+            "colorbar": [colorbar],
+        }
+        if has_markers:
+            update.update({
+                "marker.color": [city_z],
+                "marker.colorscale": [colorscale],
+                "marker.cmin": [zmin],
+                "marker.cmax": [zmax],
+            })
+        buttons.append(dict(label=label, method="restyle", args=[update, targets]))
 
     snap = snapshot_label(region_rows)
     fig.update_geos(fitbounds="locations", visible=False,
                     projection_type="natural earth")
     fig.update_layout(
-        title=dict(text=f"Карта регионов{title_suffix} ({snap})", x=0.0, xanchor="left"),
+        title=dict(text=f"Карта регионов{title_suffix} ({snap})",
+                   x=0.5, xanchor="center"),
         updatemenus=[dict(buttons=buttons, direction="down", showactive=True,
-                          x=0.5, y=1.15, xanchor="center", yanchor="top")],
-        margin=dict(l=0, r=0, t=80, b=0),
+                          x=0.0, y=1.15, xanchor="left", yanchor="top")],
+        margin=dict(l=0, r=0, t=90, b=0),
     )
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     fig.write_html(out_path, include_plotlyjs="cdn")
