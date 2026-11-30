@@ -579,7 +579,16 @@ def build_maps(region_rows, maps_dir, geo, mode, title_suffix=""):
                 marker_by_norm[normalize_region(f["properties"]["name"])] = _shift_feature(f, lon_shift)
         plot_geo = {"type": "FeatureCollection", "features": line_feats}
     else:
-        plot_geo = geo
+        # Plain GeoJSON: split polygons (regions) from points (cities) so the
+        # choropleth only receives polygons and city points become markers.
+        poly_feats = [f for f in features
+                      if (f.get("geometry") or {}).get("type") in ("Polygon", "MultiPolygon")]
+        for f in features:
+            if (f.get("geometry") or {}).get("type") == "Point":
+                nm = (f.get("properties") or {}).get("name")
+                if nm:
+                    marker_by_norm[normalize_region(nm)] = f
+        plot_geo = {"type": "FeatureCollection", "features": poly_feats}
 
     geo_by_norm = {}
     for f in plot_geo["features"]:
