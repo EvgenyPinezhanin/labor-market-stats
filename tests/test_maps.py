@@ -28,6 +28,18 @@ def _exterior_rings(geom):
     return [poly[0] for poly in geom["coordinates"]]
 
 
+def _polygons(path):
+    geo = json.loads(path.read_text(encoding="utf-8"))
+    return [shape(f["geometry"]) for f in geo["features"]
+            if f["geometry"]["type"] in ("Polygon", "MultiPolygon")]
+
+
+def _holes(geoms):
+    union = unary_union(geoms)
+    parts = union.geoms if union.geom_type == "MultiPolygon" else [union]
+    return sum(len(p.interiors) for p in parts)
+
+
 def test_every_country_has_a_map_asset():
     assert set(analyze_stats.COUNTRY_GEOJSON) == {"ru", "kz", "by"}
 
@@ -43,16 +55,20 @@ def test_country_geojson_asset_is_valid_hole_free_and_clockwise(code):
 
     geoms = [shape(f["geometry"]) for f in polys]
     assert all(g.is_valid for g in geoms)
-
-    union = unary_union(geoms)
-    parts = union.geoms if union.geom_type == "MultiPolygon" else [union]
-    holes = sum(len(p.interiors) for p in parts)
-    assert holes == 0, f"{code} map has {holes} gap-holes"
+    assert _holes(geoms) == 0, f"{code} map has gap-holes"
 
     # plotly only fills clockwise exteriors
     for feature in polys:
         for ring in _exterior_rings(feature["geometry"]):
             assert _signed_area(ring) < 0, f"{code} has a counter-clockwise ring"
+
+
+@pytest.mark.parametrize("code", ["kz", "by"])
+def test_country_border_aligns_to_russia_without_seams(code):
+    """No gaps between Russia and KZ/BY after the baked border alignment."""
+    ru = _polygons(ROOT / "geojson" / analyze_stats.COUNTRY_GEOJSON["ru"])
+    other = _polygons(ROOT / "geojson" / analyze_stats.COUNTRY_GEOJSON[code])
+    assert _holes(ru + other) == 0, f"seam gap between Russia and {code}"
 
 
 def test_key_of_is_country_scoped_and_normalizes_names():

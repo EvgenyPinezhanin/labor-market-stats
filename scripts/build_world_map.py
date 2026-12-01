@@ -46,6 +46,8 @@ from analyze_stats import (  # noqa: E402
 
 COUNTRIES = ("ru", "kz", "by")
 COUNTRY_LABELS = {"ru": "Россия", "kz": "Казахстан", "by": "Беларусь"}
+# Font sizes: Russia is by far the largest country, so its label is bigger.
+COUNTRY_LABEL_SIZE = {"ru": 32, "kz": 22, "by": 20}
 
 
 def _rings_from_geom(g):
@@ -108,6 +110,7 @@ def _merge_geojson(country_meta):
         anchor = union.representative_point()
         country_meta[code] = {
             "label": COUNTRY_LABELS[code],
+            "size": COUNTRY_LABEL_SIZE[code],
             "anchor": (anchor.y, anchor.x),
             "outline": _rings_from_geom(union),
         }

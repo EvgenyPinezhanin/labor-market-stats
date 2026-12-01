@@ -53,9 +53,9 @@ COUNTRY_ROOTS = {"ru": "113", "kz": "40", "by": "16"}
 COUNTRY_CURRENCY = {"ru": "₽", "kz": "₸", "by": "Br"}
 # country code -> merged geojson asset (regions + city points)
 COUNTRY_GEOJSON = {
-    "ru": "russia_regions_full.geojson",
-    "kz": "kazakhstan_regions_full.geojson",
-    "by": "belarus_regions_full.geojson",
+    "ru": "russia.geojson",
+    "kz": "kazakhstan.geojson",
+    "by": "belarus.geojson",
 }
 AREAS_URL = "https://api.hh.ru/areas"
 GEOJSON_URL = "https://raw.githubusercontent.com/codeforgermany/click_that_hood/main/public/data/russia.geojson"
@@ -223,7 +223,7 @@ def load_map_geojson(source, country, geojson_file, geojson_url, cache_path):
     """
     if source == "hhru":
         code = country.lower()
-        local_default = os.path.join(GEOJSON_DIR, f"hhru_map_{code}.geojson")
+        local_default = os.path.join(GEOJSON_DIR, "sources", f"hhru_map_{code}.geojson")
         for cand in (cache_path, local_default):
             if cand and os.path.exists(cand):
                 print(f"Map source: hhru (local {cand})")
@@ -240,9 +240,9 @@ def load_map_geojson(source, country, geojson_file, geojson_url, cache_path):
         return _read_json(geojson_file), "geojson"
     local_default = os.path.join(
         GEOJSON_DIR,
-        COUNTRY_GEOJSON.get(country.lower(), "russia_regions_full.geojson"),
+        COUNTRY_GEOJSON.get(country.lower(), "russia.geojson"),
     )
-    local_fallback = os.path.join(GEOJSON_DIR, "russia_regions.geojson")
+    local_fallback = os.path.join(GEOJSON_DIR, "sources", "russia_regions.geojson")
     if geojson_url:
         print(f"Map source: geojson (fetch {geojson_url})")
         geo = _fetch_json(geojson_url)
@@ -755,7 +755,8 @@ def build_maps(region_rows, out_path, geo, mode, title_suffix="",
             fig.add_trace(go.Scattergeo(
                 lat=[anchor[0]], lon=[anchor[1]], mode="text",
                 text=[label], hoverinfo="skip",
-                textfont=dict(size=20, color="rgba(30,30,30,0.42)",
+                textfont=dict(size=meta.get("size", 20),
+                              color="rgba(20,20,20,0.65)",
                               family="Arial, sans-serif"),
                 showlegend=False,
             ))

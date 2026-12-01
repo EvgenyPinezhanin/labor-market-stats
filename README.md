@@ -18,10 +18,11 @@ python3 scripts/fetch_stats.py --country ru   # -> data/stats_ru_YYYY-MM-DD.json
 python3 scripts/fetch_stats.py --country kz
 python3 scripts/fetch_stats.py --country by
 
-# 2. Build the map assets (regions + city points) under geojson/
-python3 scripts/merge_geojson.py --country ru   # base + new territories + cities
-python3 scripts/merge_geojson.py --country kz   # from hh.ru mapGeo.json
-python3 scripts/merge_geojson.py --country by
+# 2. Build the canonical map assets (regions + city points) under geojson/
+#    (build ru first: it is the border reference for kz/by)
+python3 scripts/merge_geojson.py --country ru   # -> geojson/russia.geojson
+python3 scripts/merge_geojson.py --country kz   # -> geojson/kazakhstan.geojson (aligned to ru)
+python3 scripts/merge_geojson.py --country by   # -> geojson/belarus.geojson (aligned to ru)
 
 # 3. Per-country analysis: CSVs, charts and a map in analysis/<Country>/
 python3 scripts/analyze_stats.py --country ru    # analysis/Russia/{statistics,federal_districts,regions,map.html,map_it.html}
@@ -33,7 +34,7 @@ python3 scripts/build_world_map.py               # analysis/world.html, analysis
 ```
 
 `analyze_stats.py` auto-picks the newest `data/stats_<country>_*.json` and `data/areas_*.json`.
-Maps use `geojson/<country>_regions_full.geojson` (default `--map-source geojson`).
+Maps use `geojson/<country>.geojson` (default `--map-source geojson`); raw sources live in `geojson/sources/`.
 
 ## Data sources
 

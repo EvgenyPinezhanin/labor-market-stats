@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
-"""Build the map GeoJSON assets under ``geojson/``.
+"""Build the canonical map GeoJSON assets under ``geojson/``.
 
 Two pipelines:
 
-* ``--country ru`` (default) merges ``geojson/russia_regions.geojson`` (the
-  click_that_hood base) with the Crimea + new territories and the city markers
-  from ``geojson/hhru_map_ru.geojson``.  Simplification is topological (via
-  ``topojson``) so shared borders are simplified once and do not leave
-  gaps/overlaps; the new territories are first aligned to the base border.
+* ``--country ru`` (default) merges ``geojson/sources/russia_regions.geojson``
+  (the click_that_hood base) with the Crimea + new territories and the city
+  markers from ``geojson/sources/hhru_map_ru.geojson``.  Simplification is
+  topological (via ``topojson``) so shared borders are simplified once and do
+  not leave gaps/overlaps; the new territories are first aligned to the base.
 
 * ``--country kz`` / ``--country by`` build the country map straight from
   hh.ru's own ``mapGeo.json`` (the same provider as the stats, so region names
   line up 1:1).  Region rings arrive as closed LineStrings and are turned into
   CW polygons; tiny gap-slivers between regions are filled into the adjacent
-  region.
+  region, then the national border is aligned to ``geojson/russia.geojson`` so
+  the combined map has no seams (build ``ru`` first).
 
-Both write a ``*_regions_full.geojson`` = region polygons + city points, with
+Both write ``geojson/<country>.geojson`` = region polygons + city points, with
 every exterior ring oriented clockwise (plotly only fills CW rings).
 
 Usage:
-    python3 scripts/merge_geojson.py                 # Russia
+    python3 scripts/merge_geojson.py                 # Russia (reference)
     python3 scripts/merge_geojson.py --country kz    # Kazakhstan
     python3 scripts/merge_geojson.py --country by    # Belarus
 """
@@ -42,18 +43,19 @@ from shapely.ops import unary_union  # noqa: E402
 from analyze_stats import _line_to_polygon, normalize_region  # noqa: E402
 
 GEOJSON_DIR = os.path.join(os.path.dirname(SCRIPTS_DIR), "geojson")
+SOURCES_DIR = os.path.join(GEOJSON_DIR, "sources")
 
 # Russia: click_that_hood base + hh.ru territories/cities.
-BASE_PATH = os.path.join(GEOJSON_DIR, "russia_regions.geojson")
-HHRU_RU_PATH = os.path.join(GEOJSON_DIR, "hhru_map_ru.geojson")
-OUT_RU_PATH = os.path.join(GEOJSON_DIR, "russia_regions_full.geojson")
+BASE_PATH = os.path.join(SOURCES_DIR, "russia_regions.geojson")
+HHRU_RU_PATH = os.path.join(SOURCES_DIR, "hhru_map_ru.geojson")
+OUT_RU_PATH = os.path.join(GEOJSON_DIR, "russia.geojson")
 
-# KZ/BY: built directly from hh.ru's mapGeo.json.
+# KZ/BY: built directly from hh.ru's mapGeo.json, then aligned to Russia's border.
 COUNTRY_SOURCES = {
-    "kz": (os.path.join(GEOJSON_DIR, "hhru_map_kz.geojson"),
-           os.path.join(GEOJSON_DIR, "kazakhstan_regions_full.geojson")),
-    "by": (os.path.join(GEOJSON_DIR, "hhru_map_by.geojson"),
-           os.path.join(GEOJSON_DIR, "belarus_regions_full.geojson")),
+    "kz": (os.path.join(SOURCES_DIR, "hhru_map_kz.geojson"),
+           os.path.join(GEOJSON_DIR, "kazakhstan.geojson")),
+    "by": (os.path.join(SOURCES_DIR, "hhru_map_by.geojson"),
+           os.path.join(GEOJSON_DIR, "belarus.geojson")),
 }
 
 SKIP_CITIES = {"Москва", "Санкт-Петербург"}
@@ -108,9 +110,30 @@ def _orient_geom(g):
     return MultiPolygon([orient(p, sign=-1) for p in g.geoms])
 
 
+def _drop_slivers(g, min_area: float = 1e-9):
+    """Remove near-zero-area parts (welding artefacts of clip/fill).
+
+    A degenerate part can carry a counter-clockwise exterior ring, which would
+    make plotly fill the whole map; dropping it keeps every remaining ring a
+    proper clockwise polygon.
+    """
+    if g.geom_type == "Polygon":
+        return g if g.area >= min_area else None
+    parts = [p for p in g.geoms if p.area >= min_area]
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else MultiPolygon(parts)
+
+
 def _to_features(items):
-    return [{"type": "Feature", "properties": {"name": name},
-             "geometry": mapping(_orient_geom(g))} for name, g in items]
+    features = []
+    for name, g in items:
+        g = _drop_slivers(g)
+        if g is None or g.is_empty:
+            continue
+        features.append({"type": "Feature", "properties": {"name": name},
+                         "geometry": mapping(_orient_geom(g))})
+    return features
 
 
 def _write(features, out_path) -> None:
@@ -216,6 +239,42 @@ def build_russia(tolerance: float) -> dict:
 # --------------------------------------------------------------------------- #
 # KZ / BY pipeline (hh.ru mapGeo.json -> polygons + city points)
 # --------------------------------------------------------------------------- #
+def _load_reference_union():
+    """Union of Russia's polygons — the border the KZ/BY maps snap to."""
+    with open(OUT_RU_PATH, encoding="utf-8") as fh:
+        ref = json.load(fh)
+    geoms = [shape(f["geometry"]) for f in ref["features"]
+             if f["geometry"]["type"] in ("Polygon", "MultiPolygon")]
+    return unary_union(geoms)
+
+
+def _align_to_reference(items, reference):
+    """Adopt the reference country's border (the reference is not modified).
+
+    Each region loses the part overlapping the reference, then the seam gaps
+    (holes of the union of ``items + reference``) are filled into the nearest own
+    region, so the country tiles exactly against the reference border.
+    """
+    clipped = []
+    for name, g in items:
+        g2 = g.difference(reference)
+        if not g2.is_valid:
+            g2 = g2.buffer(0)
+        if not g2.is_empty:
+            clipped.append([name, g2])
+    items = clipped
+    for _ in range(5):
+        union = unary_union([g for _, g in items] + [reference])
+        parts = union.geoms if union.geom_type == "MultiPolygon" else [union]
+        holes = [Polygon(ring) for part in parts for ring in part.interiors]
+        if not holes:
+            break
+        for hole in holes:
+            best = min(range(len(items)), key=lambda i: items[i][1].distance(hole))
+            items[best][1] = unary_union([items[best][1], hole])
+    return items
+
+
 def build_country(code: str) -> dict:
     src_path, out_path = COUNTRY_SOURCES[code]
     with open(src_path, encoding="utf-8") as fh:
@@ -239,6 +298,12 @@ def build_country(code: str) -> dict:
                            "geometry": f["geometry"]})
 
     items = _fill_holes_until_clean(items)
+    # Snap the national border to Russia so the combined map has no seams.
+    if os.path.exists(OUT_RU_PATH):
+        items = _align_to_reference(items, _load_reference_union())
+    elif os.path.exists(out_path):
+        print("warning: russia.geojson not found; skipping border alignment",
+              file=sys.stderr)
     features = _to_features(items) + cities
     _write(features, out_path)
     return {"country": code, "out": out_path, "features": features,
